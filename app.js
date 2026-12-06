@@ -1,0 +1,952 @@
+/* PullDistrict administratie, fase 1 */
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import * as C from './calc.js';
+
+const VERSIE = '1.0';
+const API = 'https://api.tcgdex.net/v2/en';
+const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// ---------- hulpjes ----------
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const vandaag = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Amsterdam' }).format(new Date());
+const datumNL = d => (d ? String(d).slice(0, 10).split('-').reverse().join('-') : '');
+const ls = {
+  get: (k, d = null) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* geen opslag */ } },
+};
+
+const BETAAL = [['kas', 'Kas'], ['bunq', 'bunq']];
+const SOORTEN = [['single', 'Single'], ['sealed', 'Sealed'], ['graded', 'Graded'], ['overig', 'Overig']];
+const SOORT_KORT = { single: 'S', sealed: 'SEAL', graded: 'SLAB', overig: '?' };
+const CONDITIES = [['', 'n.v.t.'], 'MT', 'NM', 'EX', 'GD', 'LP', 'PL', 'PO'];
+const TALEN = ['EN', 'JP', 'NL', 'DE', 'FR', 'IT', 'ES', 'KR', 'CN'];
+const STATUS = { voorraad: 'op voorraad', verkocht: 'verkocht', geruild: 'geruild', afgeboekt: 'afgeboekt', vervallen: 'vervallen' };
+const TXNAAM = { inkoop: 'Inkoop', verkoop: 'Verkoop', trade: 'Trade', afboeking: 'Afboeking' };
+const CATS = ['Beurstafels', 'Bank (bunq)', 'Sleeves en verpakking', 'Drukwerk en print', 'Abonnementen en software', 'Reizen en parkeren', 'Inrichting stand', 'Grading', 'Overig'];
+const TABS = [['voorraad', 'Voorraad'], ['inkoop', 'Inkoop'], ['trade', 'Trade'], ['kosten', 'Kosten'], ['meer', 'Meer']];
+const MARK = `<svg class="mark" viewBox="0 0 600 600" fill="none" stroke-width="73.5" aria-hidden="true"><path d="M132 48 L300 184.5 L468 48" stroke="#F4F1EC"/><path d="M132 552 L300 415.5 L468 552" stroke="#F4F1EC"/><path d="M48 132 L184.5 300 L48 468" stroke="#C8873F"/><path d="M552 132 L415.5 300 L552 468" stroke="#C8873F"/></svg>`;
+
+const legeRegel = () => ({ soort: 'single', naam: '', set_naam: '', set_code: '', nummer: '', taal: 'EN', conditie: 'NM', variant: '', grading: '', api_bron: '', api_id: '', afbeelding_url: '', marktwaarde: '', inkoopprijs: '', aantal: '1', btw_regime: 'marge', locatie: '', notitie: '', trend: null });
+const nieuweBon = () => ({ tegenpartij: '', datum: '', totaal: '', regels: [] });
+const nieuweKost = () => ({ omschrijving: '', bedrag: '', btw_tarief: '0', categorie: CATS[0], datum: '', betaalwijze: 'bunq', beurs: true, leverancier: '' });
+
+// ---------- toestand ----------
+const S = {
+  authKlaar: false, user: null, geladen: false, online: navigator.onLine, fout: null,
+  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), inst: {},
+  tab: 'voorraad', sub: null,
+  zoek: '', fSoort: '', fStatus: 'voorraad', toon: 100,
+  mandje: [],
+  inkoop: nieuweBon(), trade: nieuweBon(), kf: nieuweKost(), bf: { naam: '', datum: '', plaats: '', begin_kas: '' },
+  login: { email: '', wachtwoord: '', fout: '' },
+  betaalwijze: ls.get('pd_betaalwijze', 'kas'),
+  beursKeuze: ls.get('pd_beurs', null),
+  sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null),
+};
+const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen };
+
+const pak = pad => pad.split('.').reduce((o, k) => o?.[k], S);
+function zet(pad, v) {
+  const ks = pad.split('.');
+  const l = ks.pop();
+  ks.reduce((o, k) => o[k], S)[l] = v;
+}
+const korVanaf = () => S.inst.kor_vanaf || null;
+const grens = () => Number(S.inst.inkoopverklaring_grens) || 500;
+const actieveBeurs = () => (S.beursKeuze?.dag === vandaag() && S.beurzen.get(S.beursKeuze.id)) || null;
+const kop = () => { const b = actieveBeurs(); return { datum: b?.datum || vandaag(), beurs_id: b?.id || null, betaalwijze: S.betaalwijze }; };
+const txDatum = id => S.tx.get(id)?.datum;
+const cmUrl = naam => `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(naam || '')}`;
+const setNaam = kaartId => { const s = String(kaartId).slice(0, String(kaartId).lastIndexOf('-')); return S.sets?.map?.[s] || s; };
+
+function kiesBeursAuto() {
+  if (actieveBeurs()) return;
+  const nu = [...S.beurzen.values()].find(b => b.datum === vandaag());
+  S.beursKeuze = nu ? { id: nu.id, dag: vandaag() } : null;
+  ls.set('pd_beurs', S.beursKeuze);
+}
+
+// ---------- meldingen ----------
+let toastTimer;
+function toast(tekst, fout) {
+  const t = $('#toast');
+  t.textContent = tekst;
+  t.className = 'toon' + (fout ? ' fout' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = ''), fout ? 5000 : 2200);
+}
+
+// ---------- data ----------
+async function alles(tabel, order) {
+  const uit = [];
+  for (let van = 0; ; van += 1000) {
+    const { data, error } = await sb.from(tabel).select('*').order(order).range(van, van + 999);
+    if (error) throw new Error(error.message);
+    uit.push(...data);
+    if (data.length < 1000) break;
+  }
+  return uit;
+}
+
+async function laadAlles() {
+  const [leden, items, tx, kosten, beurzen, inst] = await Promise.all([
+    alles('leden', 'email'), alles('items', 'volgnr'), alles('transacties', 'volgnr'),
+    alles('kosten', 'volgnr'), alles('beurzen', 'datum'), alles('instellingen', 'sleutel'),
+  ]);
+  S.leden = leden;
+  const vul = (m, rijen) => { m.clear(); rijen.forEach(r => m.set(r.id, r)); };
+  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen);
+  S.inst = Object.fromEntries(inst.map(r => [r.sleutel, r.waarde]));
+  S.geladen = true;
+  S.laatsteLaad = Date.now();
+  S.mandje = S.mandje.filter(m => S.items.get(m.id)?.status === 'voorraad');
+  kiesBeursAuto();
+}
+
+let kanaal;
+function luister() {
+  if (kanaal) sb.removeChannel(kanaal);
+  let eerder = false;
+  kanaal = sb.channel('pd-live')
+    .on('postgres_changes', { event: '*', schema: 'public' }, p => {
+      if (p.table === 'instellingen') { if (p.new?.sleutel) S.inst[p.new.sleutel] = p.new.waarde; return planRender(); }
+      const m = MAPS[p.table];
+      if (!m) return;
+      if (p.eventType === 'DELETE') m.delete(p.old?.id); else if (p.new?.id) m.set(p.new.id, p.new);
+      planRender();
+    })
+    .subscribe(status => {
+      if (status === 'SUBSCRIBED') { if (eerder) herlaad(); eerder = true; }
+    });
+}
+
+async function herlaad() {
+  try { await laadAlles(); planRender(); } catch (e) { console.error(e); }
+}
+
+// Na een boeking: alleen de geraakte rijen ophalen.
+async function ververs(txId, itemIds) {
+  try {
+    const [t, i] = await Promise.all([
+      sb.from('transacties').select('*').eq('id', txId),
+      itemIds
+        ? (itemIds.length ? sb.from('items').select('*').in('id', itemIds) : Promise.resolve({ data: [] }))
+        : sb.from('items').select('*').or(`in_tx.eq.${txId},uit_tx.eq.${txId}`),
+    ]);
+    if (t.error || i.error) throw new Error((t.error || i.error).message);
+    t.data.forEach(r => S.tx.set(r.id, r));
+    i.data.forEach(r => S.items.set(r.id, r));
+  } catch (e) { console.error(e); herlaad(); }
+}
+
+async function metSlot(fn) {
+  if (S.bezig) throw new Error('Even wachten, er loopt nog een boeking');
+  S.bezig = true;
+  document.body.classList.add('bezig');
+  try { return await fn(); } finally { S.bezig = false; document.body.classList.remove('bezig'); }
+}
+
+function boek(fn, args, melding) {
+  return metSlot(async () => {
+    const eigen = fn === 'annuleer_transactie'
+      ? [...S.items.values()].filter(i => i.in_tx === args.p_id || i.uit_tx === args.p_id).map(i => i.id)
+      : null;
+    const { data, error } = await sb.rpc(fn, args);
+    if (error) throw new Error(error.message);
+    await ververs(eigen ? args.p_id : data, eigen);
+    toast(melding);
+    return data;
+  });
+}
+
+function schrijf(tabel, rij, id, melding) {
+  return metSlot(async () => {
+    const q = id ? sb.from(tabel).update(rij).eq(tabel === 'instellingen' ? 'sleutel' : 'id', id) : sb.from(tabel).insert(rij);
+    const { data, error } = await q.select();
+    if (error) throw new Error(error.message);
+    if (!data?.length) throw new Error('Opslaan is niet gelukt');
+    if (tabel === 'instellingen') data.forEach(r => (S.inst[r.sleutel] = r.waarde));
+    else data.forEach(r => MAPS[tabel].set(r.id, r));
+    if (melding) toast(melding);
+    return data[0];
+  });
+}
+
+// ---------- kaarten-API ----------
+async function haal(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('API ' + r.status);
+  return r.json();
+}
+async function laadSets() {
+  if (S.sets && Date.now() - S.sets.t < 7 * 864e5) return;
+  try {
+    const sets = await haal(`${API}/sets`);
+    S.sets = { t: Date.now(), map: Object.fromEntries(sets.map(s => [s.id, s.name])) };
+    ls.set('pd_sets', S.sets);
+  } catch (e) { console.warn('sets', e); }
+}
+async function zoekKaart() {
+  const sh = S.sheet;
+  const { naam, nummer } = C.parseZoek(sh.q);
+  if (!naam && !nummer) return;
+  sh.laden = true; sh.fout = null; HER.zoekres();
+  try {
+    await laadSets();
+    const p = new URLSearchParams();
+    if (naam) p.set('name', naam);
+    if (nummer) p.set('localId', nummer);
+    let res = await haal(`${API}/cards?${p}&pagination:page=1&pagination:itemsPerPage=80`);
+    if (!res.length && naam && nummer) {
+      const kaal = s => String(s).replace(/^0+/, '').toLowerCase();
+      res = (await haal(`${API}/cards?name=${encodeURIComponent(naam)}`)).filter(c => kaal(c.localId) === kaal(nummer));
+    }
+    sh.res = C.rangschik(res, nummer).slice(0, 80);
+  } catch (e) {
+    console.warn(e);
+    sh.fout = 'Zoeken lukt nu niet. Voeg de kaart handmatig toe.';
+  }
+  sh.laden = false;
+  if (S.sheet === sh) HER.zoekres();
+}
+
+// ---------- bouwstenen voor schermen ----------
+const veld = (label, pad, o = {}) => `<label class="veld ${o.kl || ''}"><span>${label}</span><input data-m="${pad}" value="${esc(pak(pad) ?? '')}" ${o.type ? `type="${o.type}"` : ''} ${o.dec ? 'inputmode="decimal"' : ''} ${o.ph ? `placeholder="${esc(o.ph)}"` : ''} ${o.attr || ''} autocomplete="off"></label>`;
+const kies = (label, pad, opties, attr = '') => `<label class="veld"><span>${label}</span><select data-m="${pad}" ${attr}>${opties.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}" ${String(pak(pad) ?? '') === String(v) ? 'selected' : ''}>${esc(t)}</option>`; }).join('')}</select></label>`;
+const seg = (pad, opties) => `<div class="seg">${opties.map(([v, t]) => `<button type="button" data-a="zet" data-pad="${pad}" data-v="${v}" class="${pak(pad) === v ? 'aan' : ''}">${t}</button>`).join('')}</div>`;
+const plaatje = (i, groot) => (i?.afbeelding_url
+  ? `<img loading="lazy" src="${esc(groot ? i.afbeelding_url.replace('/low.', '/high.') : i.afbeelding_url)}" alt="">`
+  : `<span class="noimg">${SOORT_KORT[i?.soort] || '?'}</span>`);
+const itemSub = i => [i.set_naam, i.nummer && '#' + i.nummer, i.conditie, i.taal && i.taal !== 'EN' && i.taal, i.variant, i.grading, i.locatie].filter(Boolean).join(' · ');
+const regelTot = r => (C.num(r.inkoopprijs) || 0) * Math.max(1, parseInt(r.aantal, 10) || 1);
+const bonTotaal = bon => C.rond(bon.regels.reduce((a, r) => a + regelTot(r), 0));
+const mandjeTotaal = () => C.rond(S.mandje.reduce((a, m) => a + (C.num(m.prijs) || 0), 0));
+
+function regelsNaarItems(regels, prijsLabel) {
+  return regels.map(r => {
+    if (!r.naam.trim()) throw new Error('Een kaart heeft nog geen naam');
+    const prijs = C.num(r.inkoopprijs);
+    if (prijs == null || prijs < 0) throw new Error(`${prijsLabel} ontbreekt bij ${r.naam}`);
+    const { trend, ...rest } = r;
+    for (const k of Object.keys(rest)) if (typeof rest[k] === 'string' && rest[k].trim() === '') rest[k] = null;
+    return {
+      ...rest, naam: r.naam.trim(), inkoopprijs: prijs, marktwaarde: C.num(r.marktwaarde),
+      aantal: Math.max(1, parseInt(r.aantal, 10) || 1),
+      inkoop_btw: r.btw_regime === 'btw' ? C.btwUit(prijs, 21) : 0,
+      grading: r.soort === 'graded' ? r.grading || null : null,
+    };
+  });
+}
+
+// ---------- schermen ----------
+function render() {
+  S.dirty = false;
+  const app = $('#app');
+  if (!S.authKlaar) { app.innerHTML = `<div class="laden">${MARK}<p>Laden</p></div>`; return; }
+  if (!S.user) { app.innerHTML = vLogin(); return; }
+  if (S.fout) { app.innerHTML = `<div class="laden"><p>${esc(S.fout)}</p><button class="knop" data-a="opnieuw">Opnieuw proberen</button><button class="knop tweede" data-a="uitloggen">Uitloggen</button></div>`; return; }
+  if (!S.geladen) { app.innerHTML = `<div class="laden">${MARK}<p>Laden</p></div>`; return; }
+  const b = actieveBeurs();
+  app.innerHTML = `
+    <header class="top">
+      <div class="merk">${MARK}<span>PULLDISTRICT</span></div>
+      <button class="chip ${b ? 'aan' : ''}" data-a="tab" data-tab="meer" data-sub="beurzen">${b ? esc(b.naam) : 'Geen beurs'}</button>
+    </header>
+    ${S.online ? '' : '<div class="melding">Geen verbinding. Boeken kan weer zodra je online bent.</div>'}
+    <main>${VIEWS[S.tab]()}</main>
+    ${S.mandje.length && S.tab === 'voorraad' ? vMandjeBalk() : ''}
+    <nav class="nav">${TABS.map(([k, t]) => `<button data-a="tab" data-tab="${k}" class="${S.tab === k ? 'aan' : ''}">${t}${k === 'trade' && S.mandje.length ? `<i>${S.mandje.length}</i>` : ''}</button>`).join('')}</nav>`;
+  herbereken();
+}
+
+function renderSheet() {
+  const root = $('#sheet-root');
+  if (!S.sheet) { root.innerHTML = ''; document.body.classList.remove('sheet-open'); return; }
+  const oud = $('.sheet', root)?.scrollTop || 0;
+  root.innerHTML = `<div class="sheet-bg" data-a="sluit-bg"><div class="sheet"><button class="sluit" data-a="sluit" aria-label="Sluiten">×</button>${SHEETS[S.sheet.type](S.sheet)}</div></div>`;
+  document.body.classList.add('sheet-open');
+  $('.sheet', root).scrollTop = oud;
+  herbereken();
+}
+
+let renderTimer;
+function planRender() {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    const a = document.activeElement;
+    if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) { S.dirty = true; return; }
+    render();
+  }, 120);
+}
+
+function vLogin() {
+  return `<form class="login" data-f="login">
+    <div class="merk groot">${MARK}<span>PULLDISTRICT</span><small>ADMINISTRATIE</small></div>
+    <label class="veld"><span>E-mail</span><input data-m="login.email" type="email" value="${esc(S.login.email)}" autocomplete="username" autocapitalize="off" required></label>
+    <label class="veld"><span>Wachtwoord</span><input data-m="login.wachtwoord" type="password" value="${esc(S.login.wachtwoord)}" autocomplete="current-password" required></label>
+    ${S.login.fout ? `<p class="waarschuwing">${esc(S.login.fout)}</p>` : ''}
+    <button class="knop">Inloggen</button>
+  </form>`;
+}
+
+// --- Voorraad ---
+function gefilterd() {
+  const woorden = S.zoek.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const uit = [];
+  for (const i of S.items.values()) {
+    if (i.status === 'vervallen') continue;
+    if (S.fStatus === 'voorraad' ? i.status !== 'voorraad' : i.status === 'voorraad') continue;
+    if (S.fSoort && i.soort !== S.fSoort) continue;
+    if (woorden.length) {
+      const t = `${i.naam} ${i.set_naam || ''} ${i.nummer || ''} ${i.locatie || ''} ${i.grading || ''} ${i.variant || ''} #${i.volgnr}`.toLowerCase();
+      if (!woorden.every(w => t.includes(w))) continue;
+    }
+    uit.push(i);
+  }
+  return uit.sort((a, b) => b.volgnr - a.volgnr);
+}
+function rij(i) {
+  const rechts = i.status === 'voorraad'
+    ? `<b>${C.eur(i.marktwaarde) || 'geen prijs'}</b><small>in ${C.eur(i.inkoopprijs)}</small>`
+    : `<b>${C.eur(i.verkoopprijs)}</b><small>${STATUS[i.status]}</small>`;
+  return `<button class="rij ${S.mandje.some(m => m.id === i.id) ? 'gekozen' : ''}" data-a="open" data-sheet="item" data-id="${i.id}">${plaatje(i)}<span class="rij-m"><b>${esc(i.naam)}</b><small>${esc(itemSub(i))}</small></span><span class="rij-r">${rechts}</span></button>`;
+}
+function vLijst() {
+  const l = gefilterd();
+  if (!l.length) return `<p class="leeg">${S.items.size ? 'Niets gevonden.' : 'Nog geen voorraad. Begin bij Inkoop.'}</p>`;
+  const som = (k) => l.reduce((a, i) => a + (Number(i[k]) || 0), 0);
+  const kop = S.fStatus === 'voorraad'
+    ? `${l.length} items · inkoop ${C.eur(som('inkoopprijs'))} · markt ${C.eur(som('marktwaarde'))}`
+    : `${l.length} items · verkocht voor ${C.eur(som('verkoopprijs'))}`;
+  return `<p class="som">${kop}</p>${l.slice(0, S.toon).map(rij).join('')}${l.length > S.toon ? `<button class="knop tweede" data-a="meer-tonen">Toon meer (${l.length - S.toon})</button>` : ''}`;
+}
+function vVoorraad() {
+  return `
+    <div class="zoekbalk"><input type="search" data-m="zoek" data-her="lijst" value="${esc(S.zoek)}" placeholder="Zoek op naam, set of nummer" autocomplete="off"></div>
+    <div class="chips">
+      ${[['', 'Alles'], ...SOORTEN].map(([v, t]) => `<button data-a="zet" data-pad="fSoort" data-v="${v}" class="chip ${S.fSoort === v ? 'aan' : ''}">${t}</button>`).join('')}
+      <button data-a="zet" data-pad="fStatus" data-v="${S.fStatus === 'voorraad' ? 'weg' : 'voorraad'}" class="chip ${S.fStatus === 'weg' ? 'aan' : ''}">Verkocht</button>
+    </div>
+    <div id="lijst">${vLijst()}</div>`;
+}
+function vMandjeBalk() {
+  return `<div class="mandje"><span><b>${S.mandje.length}</b> in mandje</span><span>
+    <button class="knop klein" data-a="open" data-sheet="verkoop">Verkopen</button>
+    <button class="knop klein tweede" data-a="tab" data-tab="trade">Trade</button>
+    <button class="knop klein tweede" data-a="mandje-leeg">Leeg</button></span></div>`;
+}
+function mandjeRegel(m, n) {
+  const i = S.items.get(m.id);
+  if (!i) return '';
+  return `<div class="regel">${plaatje(i)}<span class="rij-m"><b>${esc(i.naam)}</b><small>markt ${C.eur(i.marktwaarde) || '?'} · in ${C.eur(i.inkoopprijs)}</small></span><input class="prijs" inputmode="decimal" data-m="mandje.${n}.prijs" value="${esc(m.prijs ?? '')}" placeholder="prijs" autocomplete="off"><button class="x" data-a="mandje" data-id="${m.id}" aria-label="Verwijder">×</button></div>`;
+}
+
+// --- Inkoop en trade ---
+function vBon(doel) {
+  return S[doel].regels.map((r, n) => `<div class="regel"><button class="regel-k" data-a="regel" data-doel="${doel}" data-n="${n}">${plaatje(r)}<span class="rij-m"><b>${(parseInt(r.aantal, 10) || 1) > 1 ? esc(r.aantal) + '× ' : ''}${esc(r.naam)}</b><small>${esc([r.set_naam, r.nummer && '#' + r.nummer, r.conditie, r.btw_regime === 'btw' && 'btw-factuur'].filter(Boolean).join(' · '))}</small></span><span class="rij-r"><b>${C.num(r.inkoopprijs) == null ? 'prijs?' : C.eur(C.num(r.inkoopprijs))}</b><small>markt ${C.eur(C.num(r.marktwaarde)) || '?'}</small></span></button><button class="x" data-a="regel-del" data-doel="${doel}" data-n="${n}" aria-label="Verwijder">×</button></div>`).join('');
+}
+const bonKnoppen = doel => `<div class="knoppen"><button class="knop tweede" data-a="open" data-sheet="zoek" data-doel="${doel}">+ Kaart zoeken</button><button class="knop tweede" data-a="regel" data-doel="${doel}">+ Handmatig</button></div>`;
+
+function vInkoop() {
+  const b = S.inkoop;
+  if (!b.datum) b.datum = kop().datum;
+  return `<h1>Inkoop</h1>
+    <div class="kaart">
+      ${veld('Verkoper (naam)', 'inkoop.tegenpartij', { ph: `verplicht vanaf ${C.eur(grens())}` })}
+      <div class="rij2">${veld('Datum', 'inkoop.datum', { type: 'date' })}<div class="veld"><span>Betaald uit</span>${seg('betaalwijze', BETAAL)}</div></div>
+    </div>
+    ${vBon('inkoop') || '<p class="leeg">Nog geen kaarten op deze bon.</p>'}
+    ${bonKnoppen('inkoop')}
+    ${b.regels.length ? `
+      <div class="kaart">
+        <div class="rij2 onder">${veld('Totaalprijs collectie', 'inkoop.totaal', { dec: 1, ph: 'bijv. 250' })}<button class="knop tweede" data-a="verdeel-bon" data-doel="inkoop">Verdeel</button></div>
+        <p class="hint">Verdeelt het bedrag over de kaarten naar rato van marktwaarde.</p>
+      </div>
+      <p class="totaal">Totaal <b data-calc="inkoopTotaal"></b></p>
+      <p class="waarschuwing" data-calc="inkoopGrens"></p>
+      <button class="knop" data-a="boek-inkoop">Inkoop boeken</button>` : ''}`;
+}
+
+function vTrade() {
+  return `<h1>Trade</h1>
+    <h3>Eruit</h3>
+    ${S.mandje.length ? S.mandje.map(mandjeRegel).join('') : '<p class="leeg">Zet kaarten uit de voorraad in het mandje.</p>'}
+    <div class="knoppen"><button class="knop tweede" data-a="tab" data-tab="voorraad">+ Kiezen in voorraad</button></div>
+    <h3>Erin</h3>
+    ${vBon('trade') || '<p class="leeg">Nog niets.</p>'}
+    ${bonKnoppen('trade')}
+    <div class="kaart">
+      <p class="totaal">Eruit <b data-calc="tradeUit"></b></p>
+      <p class="totaal">Erin <b data-calc="tradeIn"></b></p>
+      <p class="totaal accent" data-calc="tradeSaldo"></p>
+      <button class="knop tweede" data-a="gelijk">Gelijk oversteken</button>
+      <p class="hint">Gelijk oversteken zet de inruilwaarde gelijk aan wat eruit gaat, verdeeld naar marktwaarde.</p>
+      <div class="veld"><span>Bijbetaling via</span>${seg('betaalwijze', BETAAL)}</div>
+      ${veld('Naam klant', 'trade.tegenpartij', { ph: `verplicht vanaf ${C.eur(grens())} erin` })}
+    </div>
+    <button class="knop" data-a="boek-trade">Trade boeken</button>`;
+}
+
+// --- Kosten ---
+function vKosten() {
+  const f = S.kf, b = actieveBeurs();
+  if (!f.datum) f.datum = kop().datum;
+  const lijst = [...S.kosten.values()].filter(k => k.status === 'actief').sort((a, z) => (z.datum > a.datum ? 1 : z.datum < a.datum ? -1 : z.volgnr - a.volgnr));
+  const jaar = vandaag().slice(0, 4);
+  const ditJaar = lijst.filter(k => k.datum.startsWith(jaar));
+  return `<h1>Kosten</h1>
+    <div class="kaart">
+      ${veld('Omschrijving', 'kf.omschrijving', { ph: 'bijv. tafel CardView Waalre' })}
+      <div class="rij2">${veld('Bedrag incl. btw', 'kf.bedrag', { dec: 1 })}${kies('Btw op de bon', 'kf.btw_tarief', [['0', 'Geen btw'], ['21', '21%'], ['9', '9%']])}</div>
+      <div class="rij2">${kies('Categorie', 'kf.categorie', CATS)}${veld('Datum', 'kf.datum', { type: 'date' })}</div>
+      <div class="veld"><span>Betaald uit</span>${seg('kf.betaalwijze', BETAAL)}</div>
+      ${b ? `<label class="vink"><input type="checkbox" data-m="kf.beurs" ${f.beurs ? 'checked' : ''}> Hoort bij ${esc(b.naam)}</label>` : ''}
+      <p class="hint" data-calc="kostenBtw"></p>
+      <button class="knop" data-a="boek-kosten">Kosten opslaan</button>
+    </div>
+    <p class="som">${jaar}: ${C.eur(ditJaar.reduce((a, k) => a + Number(k.bedrag), 0))} in ${ditJaar.length} posten</p>
+    ${lijst.slice(0, 150).map(kostRij).join('') || '<p class="leeg">Nog geen kosten.</p>'}`;
+}
+const kostRij = k => `<button class="rij" data-a="open" data-sheet="kost" data-id="${k.id}"><span class="rij-m"><b>${esc(k.omschrijving)}</b><small>${datumNL(k.datum)} · ${esc(k.categorie)} · ${k.betaalwijze}</small></span><span class="rij-r"><b>${C.eur(k.bedrag)}</b><small>${Number(k.btw_tarief) ? 'btw ' + C.eur(k.btw_bedrag) : 'geen btw'}</small></span></button>`;
+
+// --- Meer ---
+const txRij = t => `<button class="rij ${t.status === 'geannuleerd' ? 'door' : ''}" data-a="open" data-sheet="tx" data-id="${t.id}"><span class="rij-m"><b>#${t.volgnr} ${TXNAAM[t.soort]}${t.tegenpartij ? ' · ' + esc(t.tegenpartij) : ''}</b><small>${datumNL(t.datum)}${t.betaalwijze ? ' · ' + t.betaalwijze : ''}${t.status === 'geannuleerd' ? ' · geannuleerd' : ''}</small></span><span class="rij-r"><b class="${Number(t.bedrag) < 0 ? 'min' : ''}">${C.eur(t.bedrag)}</b></span></button>`;
+const terug = titel => `<button class="terug" data-a="tab" data-tab="meer">‹ Meer</button><h1>${titel}</h1>`;
+const stat = (label, waarde, kl = '') => `<div class="stat ${kl}"><span>${label}</span><b>${waarde}</b></div>`;
+
+function vMeer() {
+  if (S.sub === 'beurzen') return vBeurzen();
+  if (S.sub?.startsWith('beurs:')) return vBeurs(S.sub.slice(6));
+  if (S.sub === 'transacties') return vTransacties();
+  if (S.sub === 'instellingen') return vInstellingen();
+  const s = C.saldi(S.tx.values(), S.kosten.values());
+  const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
+  const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
+  return `<h1>Meer</h1>
+    <div class="stats">
+      ${stat('Kas', C.eur(s.kas))}${stat('bunq', C.eur(s.bunq))}
+      ${stat('Voorraad', voorraad.length + ' items')}${stat('Inkoopwaarde', C.eur(voorraad.reduce((a, i) => a + Number(i.inkoopprijs), 0)))}
+    </div>
+    <p class="hint">Kas en bunq zijn de saldi volgens deze app, vanaf de eerste boeking.</p>
+    <div class="menu">
+      <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
+      <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
+    </div>
+    <p class="hint">Versie ${VERSIE}</p>`;
+}
+
+function vBeurzen() {
+  const f = S.bf;
+  if (!f.datum) f.datum = vandaag();
+  const lijst = [...S.beurzen.values()].sort((a, b) => (a.datum < b.datum ? 1 : -1));
+  const act = actieveBeurs();
+  return `${terug('Beurzen')}
+    ${lijst.map(b => `<button class="rij" data-a="tab" data-tab="meer" data-sub="beurs:${b.id}"><span class="rij-m"><b>${esc(b.naam)}</b><small>${datumNL(b.datum)}${b.plaats ? ' · ' + esc(b.plaats) : ''}</small></span><span class="rij-r">${act?.id === b.id ? '<b class="koper">actief</b>' : ''}</span></button>`).join('') || '<p class="leeg">Nog geen beurzen.</p>'}
+    <h3>Nieuwe beursdag</h3>
+    <div class="kaart">
+      ${veld('Naam', 'bf.naam', { ph: 'bijv. CardView XL' })}
+      <div class="rij2">${veld('Datum', 'bf.datum', { type: 'date' })}${veld('Plaats', 'bf.plaats')}</div>
+      ${veld('Wisselgeld bij start (kas)', 'bf.begin_kas', { dec: 1, ph: '0,00' })}
+      <button class="knop" data-a="boek-beurs">Beursdag toevoegen</button>
+    </div>`;
+}
+
+function vBeurs(id) {
+  const b = S.beurzen.get(id);
+  if (!b) return `${terug('Beurs')}<p class="leeg">Niet gevonden.</p>`;
+  const o = C.beursOverzicht(b, [...S.tx.values()], [...S.items.values()], [...S.kosten.values()], korVanaf());
+  const act = actieveBeurs()?.id === id;
+  const tx = [...S.tx.values()].filter(t => t.beurs_id === id).sort((a, z) => z.volgnr - a.volgnr);
+  const kosten = [...S.kosten.values()].filter(k => k.beurs_id === id && k.status === 'actief');
+  if (S.beursEdit?.id !== id) S.beursEdit = { id, eind_kas: b.eind_kas == null ? '' : C.inv(b.eind_kas) };
+  return `<button class="terug" data-a="tab" data-tab="meer" data-sub="beurzen">‹ Beurzen</button>
+    <h1>${esc(b.naam)}</h1>
+    <p class="som">${datumNL(b.datum)}${b.plaats ? ' · ' + esc(b.plaats) : ''}</p>
+    <button class="knop ${act ? 'tweede' : ''}" data-a="beurs-actief" data-id="${id}">${act ? 'Actief. Tik om te stoppen' : 'Maak actief voor vandaag'}</button>
+    <h3>Resultaat</h3>
+    <div class="stats">
+      ${stat('Verkopen', o.verkopen)}${stat('Trades', o.trades)}${stat('Inkopen', o.inkopen)}${stat('Stuks eruit', o.stuksUit)}
+      ${stat('Omzet excl. btw', C.eur(o.omzet))}${stat('Kostprijs', C.eur(o.kostprijs))}
+      ${stat('Btw af te dragen', C.eur(o.btw))}${stat('Marge', C.eur(o.winst))}
+      ${stat('Kosten beurs', C.eur(o.kostenNetto))}${stat('Resultaat dag', C.eur(o.resultaat), 'accent')}
+    </div>
+    <h3>Kasboek</h3>
+    <div class="stats">
+      ${stat('Begin kas', C.eur(o.beginKas))}${stat('Kas erbij', C.eur(o.kasIn))}
+      ${stat('Kas eraf', C.eur(o.kasUit))}${stat('Kas verwacht', C.eur(o.eindKasVerwacht), 'accent')}
+      ${stat('bunq ontvangen', C.eur(o.bunqIn))}${stat('bunq betaald', C.eur(o.bunqUit))}
+    </div>
+    <div class="kaart">
+      <div class="rij2 onder">${veld('Kas geteld na afloop', 'beursEdit.eind_kas', { dec: 1 })}<button class="knop tweede" data-a="beurs-kas" data-id="${id}">Opslaan</button></div>
+      ${o.kasVerschil == null ? '' : `<p class="${o.kasVerschil === 0 ? 'hint' : 'waarschuwing'}">${o.kasVerschil === 0 ? 'Kas klopt.' : `Kasverschil ${C.eur(o.kasVerschil)}`}</p>`}
+    </div>
+    <h3>Transacties (${tx.length})</h3>
+    ${tx.map(txRij).join('') || '<p class="leeg">Nog geen transacties op deze beurs.</p>'}
+    ${kosten.length ? `<h3>Kosten</h3>${kosten.map(kostRij).join('')}` : ''}`;
+}
+
+function vTransacties() {
+  const lijst = [...S.tx.values()].sort((a, b) => b.volgnr - a.volgnr);
+  return `${terug('Transacties')}${lijst.slice(0, 200).map(txRij).join('') || '<p class="leeg">Nog geen transacties.</p>'}`;
+}
+
+function vInstellingen() {
+  if (!S.instEdit) S.instEdit = { kor: korVanaf() || '' };
+  const b = S.inst.bedrijf || {};
+  return `${terug('Instellingen')}
+    <div class="kaart">
+      ${veld('KOR actief vanaf', 'instEdit.kor', { type: 'date' })}
+      <p class="hint">Leeg laten zolang je btw-aangifte doet. Vanaf deze datum rekent de app geen btw meer.</p>
+      <button class="knop" data-a="boek-kor">Opslaan</button>
+    </div>
+    <div class="kaart">
+      <p><b>${esc(b.naam || '')}</b></p>
+      <p class="hint">KVK ${esc(b.kvk || '')} · btw-id ${esc(b.btw_id || '')}</p>
+      <p class="hint">Inkoopverklaring verplicht vanaf ${C.eur(grens())} · margemethode: ${esc(S.inst.marge_methode || '')}</p>
+    </div>`;
+}
+
+const VIEWS = { voorraad: vVoorraad, inkoop: vInkoop, trade: vTrade, kosten: vKosten, meer: vMeer };
+
+// ---------- sheets ----------
+function shItem(sh) {
+  const i = S.items.get(sh.id);
+  if (!i) return '<p class="leeg">Item niet gevonden.</p>';
+  const inTx = S.tx.get(i.in_tx), uitTx = S.tx.get(i.uit_tx);
+  const kopje = `
+    ${i.afbeelding_url ? `<div class="groot-img">${plaatje(i, 1)}</div>` : ''}
+    <h2>${esc(i.naam)}</h2>
+    <p class="som">${esc(itemSub(i)) || SOORTEN.find(s => s[0] === i.soort)[1]} · #${i.volgnr}</p>
+    <div class="stats">
+      ${stat('Marktwaarde', C.eur(i.marktwaarde) || '?')}${stat('Inkoop', C.eur(i.inkoopprijs))}
+      ${stat('Ingekocht', inTx ? datumNL(inTx.datum) + (inTx.soort === 'trade' ? ' (trade)' : '') : '?')}${stat('Btw', i.btw_regime === 'btw' ? 'btw-factuur' : 'marge')}
+    </div>
+    ${i.notitie ? `<p class="hint">${esc(i.notitie)}</p>` : ''}`;
+  if (i.status !== 'voorraad') {
+    const r = C.itemResultaat(i, inTx?.datum, uitTx?.datum, korVanaf());
+    return `${kopje}
+      <div class="stats">
+        ${stat(STATUS[i.status], uitTx ? datumNL(uitTx.datum) : '')}${stat('Verkoopprijs', C.eur(i.verkoopprijs))}
+        ${i.status === 'afgeboekt' ? '' : stat('Btw', C.eur(r.btw)) + stat('Marge na btw', C.eur(r.winst), 'accent')}
+      </div>
+      ${uitTx ? `<button class="knop tweede" data-a="open" data-sheet="tx" data-id="${uitTx.id}">Bekijk transactie #${uitTx.volgnr}</button>` : ''}`;
+  }
+  const inM = S.mandje.some(m => m.id === i.id);
+  return `${kopje}
+    <div class="kaart">
+      ${veld('Verkoopprijs', 'sheet.prijs', { dec: 1, kl: 'groot' })}
+      ${seg('betaalwijze', BETAAL)}
+      <p class="hint" data-calc="itemMarge"></p>
+      <button class="knop" data-a="verkoop1">Verkocht</button>
+    </div>
+    <div class="knoppen">
+      <button class="knop tweede" data-a="mandje" data-id="${i.id}">${inM ? 'Uit mandje' : 'In mandje'}</button>
+      <a class="knop tweede" href="${cmUrl(i.naam)}" target="_blank" rel="noopener">Cardmarket</a>
+      <button class="knop tweede" data-a="open" data-sheet="bewerk" data-id="${i.id}">Bewerken</button>
+      <button class="knop tweede" data-a="open" data-sheet="afboek" data-id="${i.id}">Afboeken</button>
+    </div>`;
+}
+
+function shVerkoop(sh) {
+  if (!S.mandje.length) return '<h2>Verkoop</h2><p class="leeg">Het mandje is leeg.</p>';
+  return `<h2>Verkoop</h2>
+    ${S.mandje.map(mandjeRegel).join('')}
+    <div class="rij2 onder">${veld('Totaalprijs verdelen', 'sheet.totaal', { dec: 1, ph: 'bijv. 50' })}<button class="knop tweede" data-a="verdeel-mandje">Verdeel</button></div>
+    <p class="totaal">Totaal <b data-calc="mandjeTotaal"></b></p>
+    ${seg('betaalwijze', BETAAL)}
+    <button class="knop" data-a="verkoop-mandje">Verkocht</button>`;
+}
+
+function shRegel(sh) {
+  const p = 'sheet.r', r = sh.r, trade = sh.doel === 'trade';
+  return `<h2>${sh.n == null ? 'Kaart toevoegen' : 'Kaart bewerken'}</h2>
+    ${r.afbeelding_url ? `<div class="groot-img klein">${plaatje(r)}</div>` : ''}
+    ${veld('Naam', p + '.naam')}
+    <div class="rij2">${veld('Set', p + '.set_naam')}${veld('Nummer', p + '.nummer')}</div>
+    <div class="rij2">${kies('Soort', p + '.soort', SOORTEN, 'data-her="sheet"')}${kies('Conditie', p + '.conditie', CONDITIES)}</div>
+    <div class="rij2">${kies('Taal', p + '.taal', TALEN)}${veld('Variant', p + '.variant', { ph: 'holo, reverse' })}</div>
+    ${r.soort === 'graded' ? veld('Grading', p + '.grading', { ph: 'bijv. PSA 10' }) : ''}
+    <div class="rij2 onder">${veld('Marktwaarde (laagste NM uit NL)', p + '.marktwaarde', { dec: 1 })}<button class="knop tweede" data-a="cardmarket">Cardmarket</button></div>
+    ${r.trend ? `<button class="hint link" data-a="trend">Trendprijs volgens API: ${C.eur(r.trend)}. Tik om over te nemen.</button>` : ''}
+    <div class="rij2">${veld(trade ? 'Inruilwaarde per stuk' : 'Inkoopprijs per stuk', p + '.inkoopprijs', { dec: 1 })}${veld('Aantal', p + '.aantal', { attr: 'inputmode="numeric"' })}</div>
+    ${trade ? '' : `<div class="veld"><span>Btw bij inkoop</span>${seg(p + '.btw_regime', [['marge', 'Geen btw (marge)'], ['btw', 'Btw-factuur']])}</div>`}
+    <div class="rij2">${veld('Locatie', p + '.locatie', { ph: 'case, map' })}${veld('Notitie', p + '.notitie')}</div>
+    <div class="knoppen"><button class="knop" data-a="regel-ok">Opslaan</button><button class="knop tweede" data-a="regel-ok" data-volgende="1">Opslaan en volgende</button></div>`;
+}
+
+function vZoekRes(sh) {
+  if (sh.laden) return '<p class="leeg">Zoeken</p>';
+  if (sh.fout) return `<p class="leeg">${esc(sh.fout)}</p>`;
+  if (!sh.res) return '<p class="hint">Typ een naam, een nummer of allebei. Voorbeeld: charizard 125</p>';
+  if (!sh.res.length) return '<p class="leeg">Geen kaarten gevonden.</p>';
+  return `<div class="grid">${sh.res.map((c, n) => `<button data-a="kies-kaart" data-n="${n}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(setNaam(c.id))} #${esc(c.localId)}</small></button>`).join('')}</div>`;
+}
+function shZoek(sh) {
+  return `<h2>Kaart zoeken</h2>
+    <form data-f="zoek" class="rij2 onder"><input type="search" data-m="sheet.q" value="${esc(sh.q)}" placeholder="naam en/of nummer" autocomplete="off" enterkeyhint="search"><button class="knop">Zoek</button></form>
+    <div id="zoekres">${vZoekRes(sh)}</div>
+    <button class="knop tweede" data-a="regel" data-doel="${sh.doel}">Niet gevonden? Handmatig toevoegen</button>`;
+}
+
+function shBewerk(sh) {
+  const p = 'sheet.r';
+  return `<h2>Bewerken</h2>
+    ${veld('Naam', p + '.naam')}
+    <div class="rij2">${veld('Set', p + '.set_naam')}${veld('Nummer', p + '.nummer')}</div>
+    <div class="rij2">${kies('Soort', p + '.soort', SOORTEN)}${kies('Conditie', p + '.conditie', CONDITIES)}</div>
+    <div class="rij2">${kies('Taal', p + '.taal', TALEN)}${veld('Variant', p + '.variant')}</div>
+    ${veld('Grading', p + '.grading')}
+    <div class="rij2">${veld('Marktwaarde', p + '.marktwaarde', { dec: 1 })}${veld('Inkoopprijs', p + '.inkoopprijs', { dec: 1 })}</div>
+    <div class="veld"><span>Btw bij inkoop</span>${seg(p + '.btw_regime', [['marge', 'Geen btw (marge)'], ['btw', 'Btw-factuur']])}</div>
+    <div class="rij2">${veld('Locatie', p + '.locatie')}${veld('Notitie', p + '.notitie')}</div>
+    <p class="hint">Een gewijzigde inkoopprijs past de bon van de inkoop niet aan. Elke wijziging komt in het logboek.</p>
+    <button class="knop" data-a="bewerk-ok">Opslaan</button>`;
+}
+
+function shAfboek(sh) {
+  const i = S.items.get(sh.id);
+  return `<h2>Afboeken</h2><p class="som">${esc(i?.naam || '')}</p>
+    ${veld('Reden', 'sheet.reden', { ph: 'kwijt, beschadigd' })}
+    <p class="hint">Het item gaat uit de voorraad zonder opbrengst. De inkoopprijs telt dan als verlies.</p>
+    <button class="knop" data-a="afboek-ok">Afboeken</button>`;
+}
+
+function shTx(sh) {
+  const t = S.tx.get(sh.id);
+  if (!t) return '<p class="leeg">Transactie niet gevonden.</p>';
+  const erin = [...S.items.values()].filter(i => i.in_tx === t.id), eruit = [...S.items.values()].filter(i => i.uit_tx === t.id);
+  const beurs = S.beurzen.get(t.beurs_id);
+  const door = S.leden.find(l => l.email === t.door)?.naam || t.door || '';
+  const lijst = (titel, l, k) => (l.length ? `<h3>${titel} (${l.length})</h3>${l.map(i => `<div class="regel">${plaatje(i)}<span class="rij-m"><b>${esc(i.naam)}</b><small>${esc(itemSub(i))}</small></span><span class="rij-r"><b>${C.eur(i[k])}</b></span></div>`).join('')}` : '');
+  return `<h2>#${t.volgnr} ${TXNAAM[t.soort]}</h2>
+    <p class="som">${datumNL(t.datum)}${beurs ? ' · ' + esc(beurs.naam) : ''}${door ? ' · door ' + esc(door) : ''}</p>
+    <div class="stats">
+      ${stat(Number(t.bedrag) < 0 ? 'Betaald' : 'Ontvangen', C.eur(Math.abs(t.bedrag)))}${stat('Via', t.betaalwijze || 'geen geld')}
+      ${t.tegenpartij ? stat('Tegenpartij', esc(t.tegenpartij)) : ''}${stat('Status', t.status)}
+    </div>
+    ${t.notitie ? `<p class="hint">${esc(t.notitie)}</p>` : ''}
+    ${t.status === 'geannuleerd' ? `<p class="waarschuwing">Geannuleerd: ${esc(t.geannuleerd_reden || '')}</p>` : ''}
+    ${lijst('Eruit', eruit, 'verkoopprijs')}${lijst('Erin', erin, 'inkoopprijs')}
+    ${t.status === 'actief' ? `<h3>Annuleren</h3>${veld('Reden', 'sheet.reden', { ph: 'bijv. verkeerde prijs' })}<button class="knop gevaar" data-a="annuleer">Transactie annuleren</button><p class="hint">De transactie blijft zichtbaar als geannuleerd. Verkochte kaarten komen terug in de voorraad.</p>` : ''}`;
+}
+
+function shKost(sh) {
+  const k = S.kosten.get(sh.id);
+  if (!k) return '<p class="leeg">Niet gevonden.</p>';
+  const beurs = S.beurzen.get(k.beurs_id);
+  return `<h2>${esc(k.omschrijving)}</h2>
+    <p class="som">#${k.volgnr} · ${datumNL(k.datum)} · ${esc(k.categorie)}${beurs ? ' · ' + esc(beurs.naam) : ''}</p>
+    <div class="stats">${stat('Bedrag incl.', C.eur(k.bedrag))}${stat('Waarvan btw', C.eur(k.btw_bedrag))}${stat('Betaald uit', k.betaalwijze)}${stat('Status', k.status)}</div>
+    ${k.status === 'actief' ? '<button class="knop gevaar" data-a="kost-annuleer">Kostenpost annuleren</button>' : ''}`;
+}
+
+const SHEETS = { item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
+
+// ---------- live berekeningen ----------
+const CALC = {
+  mandjeTotaal: () => C.eur(mandjeTotaal()),
+  inkoopTotaal: () => C.eur(bonTotaal(S.inkoop)),
+  inkoopGrens: () => (bonTotaal(S.inkoop) >= grens() ? `Vanaf ${C.eur(grens())} is een inkoopverklaring verplicht. Vul de naam van de verkoper in. Het document zelf komt in fase 3.` : ''),
+  tradeUit: () => C.eur(mandjeTotaal()),
+  tradeIn: () => C.eur(bonTotaal(S.trade)),
+  tradeSaldo: () => {
+    const s = C.rond(mandjeTotaal() - bonTotaal(S.trade));
+    return s === 0 ? 'Gelijk oversteken, geen bijbetaling' : s > 0 ? `Klant betaalt bij: ${C.eur(s)}` : `Wij betalen bij: ${C.eur(-s)}`;
+  },
+  kostenBtw: () => {
+    const b = C.num(S.kf.bedrag), t = Number(S.kf.btw_tarief);
+    if (b == null || !t) return '';
+    const kor = C.korActief(S.kf.datum, korVanaf());
+    return `Btw ${C.eur(C.btwUit(b, t))}. ${kor ? 'Onder de KOR niet terug te vragen.' : 'Telt mee in rubriek 5b.'}`;
+  },
+  itemMarge: () => {
+    const i = S.items.get(S.sheet?.id), v = C.num(S.sheet?.prijs);
+    if (!i || v == null) return '';
+    const r = C.itemResultaat({ ...i, verkoopprijs: v }, txDatum(i.in_tx), kop().datum, korVanaf());
+    return `Marge ${C.eur(r.winst)} na ${C.eur(r.btw)} btw`;
+  },
+};
+function herbereken() {
+  document.querySelectorAll('[data-calc]').forEach(el => { el.textContent = CALC[el.dataset.calc]?.() ?? ''; });
+}
+const HER = {
+  lijst: () => { S.toon = 100; const l = $('#lijst'); if (l) l.innerHTML = vLijst(); },
+  zoekres: () => { const z = $('#zoekres'); if (z && S.sheet?.type === 'zoek') z.innerHTML = vZoekRes(S.sheet); },
+  sheet: () => renderSheet(),
+};
+
+// ---------- acties ----------
+function open(type, data = {}) { S.sheet = { type, ...data }; renderSheet(); }
+function sluit() { S.sheet = null; renderSheet(); render(); }
+
+const A = {
+  tab({ tab, sub }) { S.tab = tab; S.sub = sub || null; S.sheet = null; renderSheet(); render(); window.scrollTo(0, 0); },
+  zet({ pad, v }) {
+    zet(pad, v);
+    if (pad === 'betaalwijze') ls.set('pd_betaalwijze', v);
+    if (pad === 'fSoort' || pad === 'fStatus') S.toon = 100;
+    render(); renderSheet();
+  },
+  'meer-tonen'() { S.toon += 200; $('#lijst').innerHTML = vLijst(); },
+  sluit,
+  'sluit-bg'(_, el, e) { if (e.target === el) sluit(); },
+  open(d) {
+    const { sheet, a, ...data } = d;
+    if (sheet === 'item') { const i = S.items.get(d.id); data.prijs = i?.marktwaarde != null ? C.inv(i.marktwaarde) : ''; }
+    if (sheet === 'verkoop') data.totaal = '';
+    if (sheet === 'zoek') Object.assign(data, { q: '', res: null });
+    if (sheet === 'bewerk') { const i = S.items.get(d.id); data.r = { ...i, marktwaarde: C.inv(i.marktwaarde), inkoopprijs: C.inv(i.inkoopprijs) }; for (const k of Object.keys(data.r)) if (data.r[k] == null) data.r[k] = ''; }
+    if (sheet === 'afboek' || sheet === 'tx') data.reden = '';
+    open(sheet, data);
+    if (sheet === 'zoek') $('#sheet-root input')?.focus();
+  },
+
+  // mandje
+  mandje({ id }) {
+    const n = S.mandje.findIndex(m => m.id === id);
+    if (n >= 0) S.mandje.splice(n, 1);
+    else { const i = S.items.get(id); S.mandje.push({ id, prijs: i?.marktwaarde != null ? C.inv(i.marktwaarde) : '' }); }
+    if (S.sheet?.type === 'item') return sluit();
+    render(); renderSheet();
+  },
+  'mandje-leeg'() { S.mandje = []; render(); },
+  'verdeel-mandje'() {
+    const tot = C.num(S.sheet.totaal);
+    if (tot == null || tot < 0) throw new Error('Vul een totaalprijs in');
+    const delen = C.verdeel(tot, S.mandje.map(m => { const i = S.items.get(m.id); return Number(i?.marktwaarde) || Number(i?.inkoopprijs) || 0; }));
+    S.mandje.forEach((m, n) => (m.prijs = C.inv(delen[n])));
+    renderSheet();
+  },
+  async verkoop1() {
+    const sh = S.sheet, prijs = C.num(sh.prijs);
+    if (prijs == null || prijs < 0) throw new Error('Vul een verkoopprijs in');
+    await boek('boek_verkoop', { p_kop: kop(), p_items: [{ id: sh.id, verkoopprijs: prijs }] }, 'Verkocht');
+    S.mandje = S.mandje.filter(m => m.id !== sh.id);
+    sluit();
+  },
+  async 'verkoop-mandje'() {
+    const items = mandjeItems();
+    await boek('boek_verkoop', { p_kop: kop(), p_items: items }, `${items.length} verkocht`);
+    S.mandje = [];
+    sluit();
+  },
+
+  // bonregels (inkoop en trade)
+  regel({ doel, n }) {
+    const r = n == null ? legeRegel() : { ...S[doel].regels[n] };
+    open('regel', { doel, n: n == null ? null : Number(n), r });
+  },
+  'regel-del'({ doel, n }) { S[doel].regels.splice(Number(n), 1); render(); },
+  'regel-ok'({ volgende }) {
+    const sh = S.sheet, r = sh.r;
+    if (!r.naam.trim()) throw new Error('Vul een naam in');
+    if (C.num(r.inkoopprijs) == null) throw new Error(sh.doel === 'trade' ? 'Vul de inruilwaarde in' : 'Vul de inkoopprijs in');
+    if (sh.n == null) S[sh.doel].regels.push(r); else S[sh.doel].regels[sh.n] = r;
+    if (volgende) { open('zoek', { doel: sh.doel, q: '', res: null }); render(); $('#sheet-root input')?.focus(); } else sluit();
+  },
+  trend() { S.sheet.r.marktwaarde = C.inv(S.sheet.r.trend); renderSheet(); },
+  cardmarket() { window.open(cmUrl(S.sheet.r.naam), '_blank', 'noopener'); },
+  async 'kies-kaart'({ n }) {
+    const sh = S.sheet, c = sh.res[Number(n)];
+    let d = {};
+    try { d = await haal(`${API}/cards/${encodeURIComponent(c.id)}`); } catch (e) { console.warn(e); }
+    const off = d.set?.cardCount?.official;
+    open('regel', {
+      doel: sh.doel, n: null,
+      r: { ...legeRegel(), naam: c.name, set_naam: d.set?.name || setNaam(c.id), set_code: d.set?.id || '', nummer: String(c.localId) + (off ? '/' + off : ''), api_bron: 'tcgdex', api_id: c.id, afbeelding_url: c.image ? c.image + '/low.webp' : '', trend: d.pricing?.cardmarket?.trend ?? null },
+    });
+  },
+  'verdeel-bon'({ doel }) {
+    const bon = S[doel], tot = C.num(bon.totaal);
+    if (tot == null || tot < 0) throw new Error('Vul een totaalprijs in');
+    if (bon.regels.some(r => !C.num(r.marktwaarde))) toast('Tip: zonder marktwaarde krijgt een kaart 0 toegewezen', true);
+    bon.regels = C.verdeelOverRegels(tot, bon.regels);
+    render();
+  },
+  async 'boek-inkoop'() {
+    const b = S.inkoop, items = regelsNaarItems(b.regels, 'Inkoopprijs');
+    if (bonTotaal(b) >= grens() && !b.tegenpartij.trim()) throw new Error(`Vanaf ${C.eur(grens())} is de naam van de verkoper verplicht`);
+    await boek('boek_inkoop', { p_kop: { ...kop(), datum: b.datum || kop().datum, tegenpartij: b.tegenpartij }, p_items: items }, 'Inkoop geboekt');
+    S.inkoop = nieuweBon();
+    render(); window.scrollTo(0, 0);
+  },
+  gelijk() {
+    if (!S.trade.regels.length) throw new Error('Voeg eerst toe wat erin komt');
+    S.trade.regels = C.verdeelOverRegels(mandjeTotaal(), S.trade.regels);
+    render();
+  },
+  async 'boek-trade'() {
+    const t = S.trade;
+    if (!S.mandje.length) throw new Error('Kies eerst wat eruit gaat');
+    if (!t.regels.length) throw new Error('Voeg toe wat erin komt');
+    const uit = mandjeItems(), erin = regelsNaarItems(t.regels, 'Inruilwaarde');
+    if (bonTotaal(t) >= grens() && !t.tegenpartij.trim()) throw new Error(`Vanaf ${C.eur(grens())} is de naam van de klant verplicht`);
+    await boek('boek_trade', { p_kop: { ...kop(), tegenpartij: t.tegenpartij }, p_uit: uit, p_in: erin }, 'Trade geboekt');
+    S.mandje = []; S.trade = nieuweBon();
+    render(); window.scrollTo(0, 0);
+  },
+
+  // items
+  async 'bewerk-ok'() {
+    const { id, r } = S.sheet;
+    const prijs = C.num(r.inkoopprijs);
+    if (!r.naam.trim()) throw new Error('Vul een naam in');
+    if (prijs == null || prijs < 0) throw new Error('Vul de inkoopprijs in');
+    const leeg = v => (String(v ?? '').trim() === '' ? null : String(v).trim());
+    await schrijf('items', {
+      naam: r.naam.trim(), set_naam: leeg(r.set_naam), nummer: leeg(r.nummer), soort: r.soort, conditie: leeg(r.conditie), taal: r.taal || 'EN',
+      variant: leeg(r.variant), grading: leeg(r.grading), marktwaarde: C.num(r.marktwaarde), inkoopprijs: prijs,
+      btw_regime: r.btw_regime, inkoop_btw: r.btw_regime === 'btw' ? C.btwUit(prijs, 21) : 0, locatie: leeg(r.locatie), notitie: leeg(r.notitie),
+    }, id, 'Opgeslagen');
+    open('item', { id, prijs: C.num(r.marktwaarde) != null ? C.inv(C.num(r.marktwaarde)) : '' });
+    render();
+  },
+  async 'afboek-ok'() {
+    const { id, reden } = S.sheet;
+    if (!reden.trim()) throw new Error('Geef een reden op');
+    await boek('boek_afboeking', { p_kop: { datum: vandaag(), notitie: reden }, p_ids: [id] }, 'Afgeboekt');
+    S.mandje = S.mandje.filter(m => m.id !== id);
+    sluit();
+  },
+  async annuleer() {
+    const { id, reden } = S.sheet;
+    if (!reden.trim()) throw new Error('Geef een reden op');
+    await boek('annuleer_transactie', { p_id: id, p_reden: reden }, 'Transactie geannuleerd');
+    sluit();
+  },
+
+  // kosten
+  async 'boek-kosten'() {
+    const f = S.kf, bedrag = C.num(f.bedrag), b = actieveBeurs();
+    if (!f.omschrijving.trim()) throw new Error('Vul een omschrijving in');
+    if (bedrag == null || bedrag <= 0) throw new Error('Vul het bedrag in');
+    await schrijf('kosten', {
+      omschrijving: f.omschrijving.trim(), categorie: f.categorie, bedrag, btw_tarief: Number(f.btw_tarief),
+      btw_bedrag: C.btwUit(bedrag, f.btw_tarief), betaalwijze: f.betaalwijze, datum: f.datum || vandaag(),
+      beurs_id: b && f.beurs ? b.id : null,
+    }, null, 'Kosten opgeslagen');
+    S.kf = { ...nieuweKost(), categorie: f.categorie, betaalwijze: f.betaalwijze };
+    render();
+  },
+  async 'kost-annuleer'() { await schrijf('kosten', { status: 'geannuleerd' }, S.sheet.id, 'Kostenpost geannuleerd'); sluit(); },
+
+  // beurzen
+  async 'boek-beurs'() {
+    const f = S.bf;
+    if (!f.naam.trim()) throw new Error('Vul een naam in');
+    const b = await schrijf('beurzen', { naam: f.naam.trim(), datum: f.datum || vandaag(), plaats: f.plaats.trim() || null, begin_kas: C.num(f.begin_kas) || 0 }, null, 'Beursdag toegevoegd');
+    S.bf = { naam: '', datum: '', plaats: '', begin_kas: '' };
+    kiesBeursAuto();
+    A.tab({ tab: 'meer', sub: 'beurs:' + b.id });
+  },
+  'beurs-actief'({ id }) {
+    S.beursKeuze = actieveBeurs()?.id === id ? null : { id, dag: vandaag() };
+    ls.set('pd_beurs', S.beursKeuze);
+    S.inkoop.datum = ''; S.kf.datum = '';
+    render();
+  },
+  async 'beurs-kas'({ id }) {
+    const v = C.num(S.beursEdit.eind_kas);
+    await schrijf('beurzen', { eind_kas: v }, id, 'Kas opgeslagen');
+    S.beursEdit = null;
+    render();
+  },
+  async 'boek-kor'() {
+    await schrijf('instellingen', { waarde: S.instEdit.kor || null }, 'kor_vanaf', 'Opgeslagen');
+    S.instEdit = null;
+    render();
+  },
+
+  // sessie
+  async uitloggen() { await sb.auth.signOut(); },
+  async opnieuw() { S.fout = null; render(); await start(); },
+};
+
+function mandjeItems() {
+  return S.mandje.map(m => {
+    const prijs = C.num(m.prijs), i = S.items.get(m.id);
+    if (prijs == null || prijs < 0) throw new Error(`Prijs ontbreekt bij ${i?.naam || 'een kaart'}`);
+    return { id: m.id, verkoopprijs: prijs };
+  });
+}
+
+// ---------- gebeurtenissen ----------
+function meldFout(err) {
+  console.warn(err?.message || err);
+  toast(err?.message || String(err), true);
+}
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-a]');
+  if (!el || el.tagName === 'A') return;
+  const f = A[el.dataset.a];
+  if (!f) return;
+  if (el.dataset.a !== 'sluit-bg') e.preventDefault();
+  try { await f(el.dataset, el, e); } catch (err) { meldFout(err); }
+});
+document.addEventListener('input', e => {
+  const t = e.target, pad = t.dataset?.m;
+  if (!pad) return;
+  zet(pad, t.type === 'checkbox' ? t.checked : t.value);
+  if (t.dataset.her) HER[t.dataset.her]?.();
+  herbereken();
+});
+document.addEventListener('focusout', () => {
+  if (S.dirty) setTimeout(() => { if (S.dirty) planRender(); }, 60);
+});
+document.addEventListener('submit', async e => {
+  e.preventDefault();
+  const soort = e.target.dataset.f;
+  try {
+    if (soort === 'zoek') { document.activeElement?.blur(); await zoekKaart(); }
+    if (soort === 'login') {
+      S.login.fout = '';
+      const { error } = await sb.auth.signInWithPassword({ email: S.login.email.trim(), password: S.login.wachtwoord });
+      if (error) { S.login.fout = 'Inloggen is niet gelukt. Controleer e-mail en wachtwoord.'; render(); }
+    }
+  } catch (err) { meldFout(err); }
+});
+document.addEventListener('error', e => { if (e.target?.tagName === 'IMG') e.target.style.visibility = 'hidden'; }, true);
+window.addEventListener('online', () => { S.online = true; herlaad(); render(); });
+window.addEventListener('offline', () => { S.online = false; render(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && S.user && S.geladen && Date.now() - S.laatsteLaad > 30000) herlaad();
+});
+
+// ---------- start ----------
+async function start() {
+  try {
+    await laadAlles();
+    if (!S.leden.length) {
+      S.fout = 'Dit account heeft geen toegang tot de administratie.';
+      return render();
+    }
+    luister();
+    render();
+  } catch (e) {
+    console.error(e);
+    S.fout = 'Laden is niet gelukt: ' + (e.message || e);
+    render();
+  }
+}
+
+sb.auth.onAuthStateChange((gebeurtenis, sessie) => {
+  setTimeout(() => {
+    const wie = sessie?.user || null;
+    const eerste = !S.authKlaar;
+    S.authKlaar = true;
+    if (!eerste && (wie?.id || null) === (S.user?.id || null)) return;
+    S.user = wie;
+    S.geladen = false; S.fout = null; S.sheet = null;
+    S.login.wachtwoord = '';
+    renderSheet(); render();
+    if (wie) start();
+    else if (kanaal) { sb.removeChannel(kanaal); kanaal = null; }
+  }, 0);
+});
+
+render();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
