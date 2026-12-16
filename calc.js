@@ -195,6 +195,17 @@ export function kwartaalBtw(jaar, q, txs, items, kosten, korVanaf) {
   const eind = new Date(Date.UTC(jaar, q * 3 + 1, 0));
   o.deadline = eind.toISOString().slice(0, 10);
   return o;
+// ---------- kilometers (fase 2c) ----------
+export const km = n => `${new Intl.NumberFormat('nl-NL', { maximumFractionDigits: 1 }).format(Number(n) || 0)} km`;
+
+// Totaal km per persoon (e-mail) in een jaar, alleen actieve ritten.
+export function kmTotalen(ritten, jaar) {
+  const uit = {};
+  for (const r of ritten) {
+    if (r.status !== 'actief' || !String(r.datum).startsWith(String(jaar))) continue;
+    uit[r.wie] = rond((uit[r.wie] || 0) + Number(r.km));
+  }
+  return uit;
 }
 
 // Jaaroverzicht voor de aangifte inkomstenbelasting.
