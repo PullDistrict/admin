@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.5';
+const VERSIE = '1.6';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -546,7 +546,32 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
+    <div class="kaart">
+      <button class="knop tweede" data-a="exporteer">Alles exporteren</button>
+      <p class="hint">Backup van alle gegevens als zip met CSV-bestanden (opent in Excel). ${ls.get('pd_export') ? 'Laatste export: ' + datumNL(ls.get('pd_export')) + '.' : 'Nog niet geëxporteerd op dit apparaat.'} Bonfoto's zitten er niet in, die staan in Supabase.</p>
+    </div>
     <p class="hint">Versie ${VERSIE}</p>`;
+}
+
+// Backup: haalt alles vers op uit Supabase (niet uit het geheugen van de app).
+async function exporteer() {
+  const tabellen = [['items', 'volgnr'], ['transacties', 'volgnr'], ['kosten', 'volgnr'], ['ritten', 'volgnr'], ['beurzen', 'datum'], ['instellingen', 'sleutel'], ['leden', 'email']];
+  const bestanden = await Promise.all(tabellen.map(async ([t, o]) => ({ naam: t + '.csv', tekst: C.csv(await alles(t, o)) })));
+  const dag = vandaag();
+  const naam = `pulldistrict-backup-${dag}.zip`;
+  const blob = new Blob([C.zip(bestanden)], { type: 'application/zip' });
+  const file = new File([blob], naam, { type: 'application/zip' });
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: naam }); }
+    catch (e) { if (e.name === 'AbortError') return false; throw e; }
+  } else {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = naam;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  ls.set('pd_export', dag);
+  return true;
 }
 
 function vBeurzen() {
@@ -1143,6 +1168,11 @@ const A = {
   async 'boek-kor'() {
     await schrijf('instellingen', { waarde: S.instEdit.kor || null }, 'kor_vanaf', 'Opgeslagen');
     S.instEdit = null;
+    render();
+  },
+
+  async exporteer() {
+    if (await metSlot(exporteer)) toast('Export klaar');
     render();
   },
 

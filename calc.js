@@ -259,3 +259,54 @@ export function jaarOverzicht(jaar, txs, items, kosten, korVanaf, leden = [], km
   o.winstNaKm = rond(o.resultaat - o.kmAftrek);
   return o;
 }
+
+// --- export (fase 3a) ---
+
+// Rijen -> CSV voor Excel NL: puntkomma, decimale komma, objecten als JSON.
+export function csv(rijen) {
+  const kol = [];
+  for (const r of rijen) for (const k of Object.keys(r)) if (!kol.includes(k)) kol.push(k);
+  const cel = v => {
+    if (v == null) return '';
+    let s = typeof v === 'number' ? String(v).replace('.', ',') : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return '﻿' + [kol.join(';'), ...rijen.map(r => kol.map(k => cel(r[k])).join(';'))].join('\r\n') + '\r\n';
+}
+
+let crcTabel;
+function crc32(b) {
+  if (!crcTabel) crcTabel = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < b.length; i++) c = crcTabel[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+// Simpele zip zonder compressie: [{ naam, tekst }] -> Uint8Array
+export function zip(bestanden, d = new Date()) {
+  const enc = new TextEncoder(), delen = [], centraal = [];
+  const tijd = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const datum = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  let pos = 0;
+  for (const f of bestanden) {
+    const naam = enc.encode(f.naam), data = enc.encode(f.tekst), crc = crc32(data);
+    const kop = new DataView(new ArrayBuffer(30));
+    [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, tijd, 2], [12, datum, 2], [14, crc, 4], [18, data.length, 4], [22, data.length, 4], [26, naam.length, 2], [28, 0, 2]]
+      .forEach(([o, v, n]) => (n === 4 ? kop.setUint32(o, v, true) : kop.setUint16(o, v, true)));
+    const cd = new DataView(new ArrayBuffer(46));
+    [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, tijd, 2], [14, datum, 2], [16, crc, 4], [20, data.length, 4], [24, data.length, 4], [28, naam.length, 2], [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, pos, 4]]
+      .forEach(([o, v, n]) => (n === 4 ? cd.setUint32(o, v, true) : cd.setUint16(o, v, true)));
+    delen.push(new Uint8Array(kop.buffer), naam, data);
+    centraal.push(new Uint8Array(cd.buffer), naam);
+    pos += 30 + naam.length + data.length;
+  }
+  const cdLen = centraal.reduce((a, b) => a + b.length, 0);
+  const eind = new DataView(new ArrayBuffer(22));
+  [[0, 0x06054b50, 4], [4, 0, 2], [6, 0, 2], [8, bestanden.length, 2], [10, bestanden.length, 2], [12, cdLen, 4], [16, pos, 4], [20, 0, 2]]
+    .forEach(([o, v, n]) => (n === 4 ? eind.setUint32(o, v, true) : eind.setUint16(o, v, true)));
+  const alle = [...delen, ...centraal, new Uint8Array(eind.buffer)];
+  const uit = new Uint8Array(alle.reduce((a, b) => a + b.length, 0));
+  let o = 0;
+  for (const b of alle) { uit.set(b, o); o += b.length; }
+  return uit;
+}

@@ -1,5 +1,5 @@
 // Eerst het netwerk (zodat je altijd de nieuwste versie krijgt), anders de laatst bewaarde kopie.
-const CACHE = 'pd-admin-v6';
+const CACHE = 'pd-admin-v7';
 const SHELL = ['./', './index.html', './style.css', './app.js', './calc.js', './config.js', './manifest.webmanifest', './icon-192.png'];
 
 self.addEventListener('install', e => {
