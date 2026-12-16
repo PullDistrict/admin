@@ -1,0 +1,34 @@
+# PullDistrict admin-app
+
+Administratie voor PullDistrict VOF (Tom en Tim): Pokémon TCG singles en sealed, verkoop op beurzen.
+Live op https://pulldistrict.github.io/admin
+
+## Werkwijze
+- Nederlands, kort en direct. Geen em dashes.
+- Per fase eerst uitleggen en wachten op akkoord van Tom.
+- Wat Tom zelf moet doen (Supabase, SQL, instellingen) stap voor stap uitleggen.
+- Niets pushen zonder akkoord.
+- Dit is een publieke repo: geen e-mailadressen, geen SQL-bestanden, geen sleutels. Alleen de publishable key in config.js mag erin.
+
+## Techniek
+- PWA zonder build: index.html, style.css, app.js (schermen en acties), calc.js (rekenfuncties zonder schermcode), config.js, sw.js.
+- Supabase (free): tabellen leden, items, transacties, kosten, beurzen, instellingen (sleutel, waarde).
+- Boekingen via RPC's: boek_inkoop, boek_verkoop, boek_trade, boek_afboeking, annuleer_transactie.
+- SQL draait Tom zelf in de Supabase SQL Editor. SQL komt niet in de repo.
+- Kaartgegevens via TCGdex API.
+- Bij een release: VERSIE in app.js ophogen en CACHE in sw.js ophogen.
+
+## Btw-regels
+- Margeregeling per stuk, geen globalisatie. Btw = (verkoop - inkoop) x 21/121, verlies telt als 0 en wordt niet verrekend.
+- Items met btw-factuur (btw_regime 'btw'): btw = verkoop x 21/121, inkoop_btw is voorbelasting.
+- Trades tellen als verkoop.
+- Kosten: btw alleen terug als die op de factuur op naam van PullDistrict staat (rubriek 5b).
+- Benzine: niet als kosten of btw invoeren, alleen 0,25 euro per km (2026) aftrek inkomstenbelasting.
+- KOR: vanaf instelling kor_vanaf rekent de app geen btw en geen voorbelasting meer.
+
+## Fases
+- Fase 1: klaar (voorraad, inkoop, trade, verkoop, kosten, beurzen, kasboek).
+- Fase 2a: kwartaaloverzicht btw, rubriek 1a en 5b (Meer > Btw-kwartaal).
+- Fase 2b: jaaroverzicht (omzet, kostprijs, marge, kosten per categorie, km, resultaat, voorraad 31-12 tegen inkoopwaarde, helft per vennoot).
+- Fase 2c: kilometers (tabel ritten, per persoon, tarief per jaar instelbaar).
+- Fase 2d: foto's van bonnen (private bucket, foto verkleinen naar ca 200 KB).
