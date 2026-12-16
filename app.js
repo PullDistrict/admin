@@ -422,6 +422,7 @@ function vMeer() {
   if (S.sub === 'transacties') return vTransacties();
   if (S.sub === 'instellingen') return vInstellingen();
   if (S.sub === 'btw') return vBtw();
+  if (S.sub === 'jaar') return vJaar();
   const s = C.saldi(S.tx.values(), S.kosten.values());
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -435,6 +436,7 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="btw">Btw-kwartaal<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="jaar">Jaaroverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -528,6 +530,50 @@ function vBtw() {
       <p class="hint">Voorbelasting: ${o.kostenAantal} kostenposten met btw, ${o.inkoopBtwStuks} items ingekocht met btw-factuur.</p>
       <p class="hint">Trades tellen als verkoop. Afboekingen en geannuleerde boekingen tellen niet mee. In de aangifte vul je hele euro's in.</p>
     </div>`;
+}
+
+function vJaar() {
+  if (!S.jaarKeuze) S.jaarKeuze = vandaag().slice(0, 4);
+  const jaren = new Set([vandaag().slice(0, 4), S.jaarKeuze]);
+  for (const t of S.tx.values()) if (t.datum) jaren.add(String(t.datum).slice(0, 4));
+  const namen = S.leden.map(l => l.naam).filter(Boolean);
+  // Kilometers komen in fase 2c; tot dan geen km-aftrek.
+  const km = {}, tarief = 0;
+  const o = C.jaarOverzicht(S.jaarKeuze, [...S.tx.values()], [...S.items.values()], [...S.kosten.values()], korVanaf(), namen, km, tarief);
+  const kmKlaar = tarief > 0;
+  return `${terug('Jaaroverzicht')}
+    ${seg('jaarKeuze', [...jaren].sort().map(j => [j, j]))}
+    <h3>Verkopen</h3>
+    <div class="stats">
+      ${stat('Stuks verkocht', o.stuksUit)}${stat('Omzet excl. btw', C.eur(o.omzet))}
+      ${stat('Kostprijs', C.eur(o.kostprijs))}${stat('Marge', C.eur(o.marge))}
+    </div>
+    <h3>Kosten</h3>
+    <div class="kaart">
+      ${o.kostenPerCat.map(c => `<p class="hint">${esc(c.cat)}: <b>${C.eur(c.bedrag)}</b></p>`).join('') || '<p class="hint">Geen kosten dit jaar.</p>'}
+      ${o.afboekStuks ? `<p class="hint">Afboekingen (${o.afboekStuks} stuks, kapot of kwijt): <b>${C.eur(o.afboekingen)}</b></p>` : ''}
+    </div>
+    <div class="stats">
+      ${stat('Kosten totaal', C.eur(o.kosten))}${stat('Afboekingen', C.eur(o.afboekingen))}
+    </div>
+    <h3>Resultaat</h3>
+    <div class="stats">
+      ${stat('Resultaat VOF', C.eur(o.resultaat), 'accent')}${stat('Km-aftrek', kmKlaar ? C.eur(o.kmAftrek) : 'volgt')}
+    </div>
+    <h3>Per vennoot (50/50)</h3>
+    <div class="stats">
+      ${o.vennoten.map(v => stat(esc(v.naam), C.eur(v.winst), 'accent')).join('')}
+    </div>
+    <div class="kaart">
+      ${o.vennoten.map(v => `<p class="hint">${esc(v.naam)}: helft ${C.eur(v.deel)}${kmKlaar ? `, min ${v.km} km x ${C.eur(tarief)} = ${C.eur(v.kmAftrek)}` : ''}</p>`).join('')}
+      <p class="hint">${kmKlaar ? 'Kilometers gaan van het deel af van wie gereden heeft.' : 'Kilometers komen erbij zodra de kilometerregistratie klaar is. Die gaan dan af van het deel van wie gereden heeft.'}</p>
+    </div>
+    <h3>Voorraad op 31-12-${esc(S.jaarKeuze)}</h3>
+    <div class="stats">
+      ${stat('Stuks', o.voorraadStuks)}${stat('Inkoopwaarde', C.eur(o.voorraad), 'accent')}
+    </div>
+    <p class="hint">Alles wat voor of op 31-12 binnenkwam en toen nog niet verkocht, geruild of afgeboekt was. Bij items met btw-factuur zonder de teruggevraagde btw.</p>
+    <p class="hint">Bedragen zijn zonder btw die je terugvraagt of afdraagt. Benzine zit in de km-aftrek. Geannuleerde boekingen tellen niet mee.</p>`;
 }
 
 function vTransacties() {

@@ -29,6 +29,6 @@ Live op https://pulldistrict.github.io/admin
 ## Fases
 - Fase 1: klaar (voorraad, inkoop, trade, verkoop, kosten, beurzen, kasboek).
 - Fase 2a: kwartaaloverzicht btw, rubriek 1a en 5b (Meer > Btw-kwartaal).
-- Fase 2b: jaaroverzicht (omzet, kostprijs, marge, kosten per categorie, km, resultaat, voorraad 31-12 tegen inkoopwaarde, helft per vennoot).
+- Fase 2b: jaaroverzicht (Meer > Jaaroverzicht, C.jaarOverzicht; km gaan af van het deel van wie reed; omzet, kostprijs, marge, kosten per categorie, km, resultaat, voorraad 31-12 tegen inkoopwaarde, helft per vennoot).
 - Fase 2c: kilometers (tabel ritten, per persoon, tarief per jaar instelbaar).
 - Fase 2d: foto's van bonnen (private bucket, foto verkleinen naar ca 200 KB).

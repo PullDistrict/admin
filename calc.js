@@ -196,3 +196,52 @@ export function kwartaalBtw(jaar, q, txs, items, kosten, korVanaf) {
   o.deadline = eind.toISOString().slice(0, 10);
   return o;
 }
+
+// Jaaroverzicht voor de aangifte inkomstenbelasting.
+// Resultaat = marge op verkochte stuks - afboekingen - kosten (excl. teruggevraagde btw).
+// Kilometers zijn eigen kosten van wie rijdt: ze gaan van het eigen deel af, niet van het gezamenlijke resultaat.
+// km: { naam: aantal km } ; tarief in euro per km. Leden: lijst met namen voor de 50/50-verdeling.
+export function jaarOverzicht(jaar, txs, items, kosten, korVanaf, leden = [], km = {}, tarief = 0) {
+  const tx = new Map();
+  for (const t of txs) tx.set(t.id, t);
+  const j = String(jaar), eind = `${j}-12-31`;
+  const isAct = t => t && t.status === 'actief';
+  const o = {
+    stuksUit: 0, verkoop: 0, omzet: 0, btw: 0, kostprijs: 0, marge: 0,
+    afboekStuks: 0, afboekingen: 0, kosten: 0, voorraadStuks: 0, voorraad: 0,
+  };
+  const perCat = {};
+  for (const it of items) {
+    if (it.status === 'vervallen') continue;
+    const inTx = tx.get(it.in_tx), uit = tx.get(it.uit_tx);
+    const inDatum = isAct(inTx) ? String(inTx.datum) : null;
+    const uitDatum = isAct(uit) ? String(uit.datum) : null;
+    // kostprijs zonder teruggevraagde btw
+    const kost = it.btw_regime === 'btw' && !korActief(inDatum, korVanaf) ? (Number(it.inkoopprijs) || 0) - (Number(it.inkoop_btw) || 0) : Number(it.inkoopprijs) || 0;
+    if (inDatum && inDatum <= eind && !(uitDatum && uitDatum <= eind)) { o.voorraadStuks++; o.voorraad += kost; }
+    if (!uitDatum || !uitDatum.startsWith(j)) continue;
+    if (uit.soort === 'afboeking') { o.afboekStuks++; o.afboekingen += kost; continue; }
+    const r = itemResultaat(it, inDatum, uitDatum, korVanaf);
+    o.stuksUit++; o.verkoop += r.verkoop; o.omzet += r.omzet; o.btw += r.btw; o.kostprijs += r.kostprijs; o.marge += r.winst;
+  }
+  for (const k of kosten) {
+    if (k.status !== 'actief' || !String(k.datum).startsWith(j)) continue;
+    const b = Number(k.bedrag) || 0;
+    const netto = korActief(k.datum, korVanaf) ? b : b - (Number(k.btw_bedrag) || 0);
+    const c = k.categorie || 'Overig';
+    perCat[c] = (perCat[c] || 0) + netto;
+    o.kosten += netto;
+  }
+  for (const k of Object.keys(o)) o[k] = rond(o[k]);
+  o.kostenPerCat = Object.entries(perCat).map(([cat, bedrag]) => ({ cat, bedrag: rond(bedrag) })).sort((a, b) => b.bedrag - a.bedrag);
+  o.resultaat = rond(o.marge - o.afboekingen - o.kosten);
+  const namen = leden.length ? leden : ['Tom', 'Tim'];
+  const delen = verdeel(o.resultaat, namen.map(() => 1));
+  o.vennoten = namen.map((naam, i) => {
+    const kmN = Number(km[naam]) || 0, aftrek = rond(kmN * (Number(tarief) || 0));
+    return { naam, deel: delen[i], km: kmN, kmAftrek: aftrek, winst: rond(delen[i] - aftrek) };
+  });
+  o.kmAftrek = rond(o.vennoten.reduce((a, v) => a + v.kmAftrek, 0));
+  o.winstNaKm = rond(o.resultaat - o.kmAftrek);
+  return o;
+}
