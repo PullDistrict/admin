@@ -78,9 +78,10 @@ export function itemResultaat(it, inDatum, uitDatum, korVanaf) {
   return { verkoop: rond(v), omzet: rond(v - btw), kostprijs: rond(kost), btw, winst: rond(v - btw - kost) };
 }
 
-// Kas- en banksaldo uit alle actieve transacties en kosten.
-export function saldi(txs, kosten) {
-  const s = { kas: 0, bunq: 0 };
+// Kas- en banksaldo uit alle actieve transacties en kosten, plus een vaste correctie
+// (geld dat buiten de app om is gestort of opgenomen, zodat de app gelijk loopt met de echte stand).
+export function saldi(txs, kosten, correctie = {}) {
+  const s = { kas: Number(correctie.kas) || 0, bunq: Number(correctie.bunq) || 0 };
   for (const t of txs) if (t.status === 'actief' && t.betaalwijze) s[t.betaalwijze] += Number(t.bedrag) || 0;
   for (const k of kosten) if (k.status === 'actief') s[k.betaalwijze] -= Number(k.bedrag) || 0;
   return { kas: rond(s.kas), bunq: rond(s.bunq) };

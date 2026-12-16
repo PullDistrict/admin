@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.3';
+const VERSIE = '1.4';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -429,7 +429,7 @@ function vMeer() {
   if (S.sub === 'btw') return vBtw();
   if (S.sub === 'jaar') return vJaar();
   if (S.sub === 'kilometers') return vKilometers();
-  const s = C.saldi(S.tx.values(), S.kosten.values());
+  const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
   return `<h1>Meer</h1>
@@ -437,7 +437,12 @@ function vMeer() {
       ${stat('Kas', C.eur(s.kas))}${stat('bunq', C.eur(s.bunq))}
       ${stat('Voorraad', voorraad.length + ' items')}${stat('Inkoopwaarde', C.eur(voorraad.reduce((a, i) => a + Number(i.inkoopprijs), 0)))}
     </div>
-    <p class="hint">Kas en bunq zijn de saldi volgens deze app, vanaf de eerste boeking.</p>
+    <p class="hint">Kas en bunq zijn de saldi volgens deze app. Klopt het niet met de echte stand, zet het dan gelijk.</p>
+    ${S.kasEdit ? `<div class="kaart">
+      <div class="rij2">${veld('Kas echt geteld', 'kasEdit.kas', { dec: 1, ph: '0,00' })}${veld('bunq echt saldo', 'kasEdit.bunq', { dec: 1, ph: '0,00' })}</div>
+      <p class="hint">De app onthoudt het verschil als correctie (storting of opname buiten de app). Winst en btw veranderen niet.</p>
+      <button class="knop" data-a="boek-saldo">Gelijkzetten</button>
+    </div>` : `<button class="knop tweede" data-a="saldo-edit">Kas en bunq gelijkzetten</button>`}
     <div class="menu">
       <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
@@ -1021,6 +1026,19 @@ const A = {
     const v = C.num(S.beursEdit.eind_kas);
     await schrijf('beurzen', { eind_kas: v }, id, 'Kas opgeslagen');
     S.beursEdit = null;
+    render();
+  },
+  'saldo-edit'() {
+    const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
+    S.kasEdit = { kas: C.inv(s.kas), bunq: C.inv(s.bunq) };
+    render();
+  },
+  async 'boek-saldo'() {
+    const kas = C.num(S.kasEdit.kas), bunq = C.num(S.kasEdit.bunq);
+    if (kas == null || bunq == null) throw new Error('Vul kas en bunq in');
+    const kaal = C.saldi(S.tx.values(), S.kosten.values());
+    await schrijf('instellingen', { waarde: { kas: C.rond(kas - kaal.kas), bunq: C.rond(bunq - kaal.bunq) } }, 'saldo_correctie', 'Kas en bunq gelijkgezet');
+    S.kasEdit = null;
     render();
   },
   async 'boek-kor'() {
