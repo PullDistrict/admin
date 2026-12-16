@@ -130,25 +130,71 @@ export function beursOverzicht(beurs, txs, items, kosten, korVanaf) {
   return o;
 }
 
-// "charizard 125" -> { naam: "charizard", nummer: "125" } ; "125/197" -> nummer 125
-export function parseZoek(q) {
+// Zoekopdracht uit elkaar halen. Herkent een nummer ("125" of "125/197"), een setcode ("OBF")
+// en een setnaam ("obsidian flames"). sets = lijst uit sets.js.
+// "charizard OBF 125" -> { naam: "charizard", nummer: "125", sets: ["sv03"], zeker: true }
+// "charizard 125/197" -> sets met 197 kaarten (zeker: false, dus ook gewoon op naam zoeken).
+export const norm = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+export const kaalNr = s => String(s ?? '').replace(/^0+(?=\w)/, '').toLowerCase();
+export function parseZoek(q, sets = []) {
   const delen = String(q || '').trim().split(/\s+/).filter(Boolean);
-  let nummer = '';
+  let nummer = '', totaal = null;
   if (delen.length) {
     const l = delen[delen.length - 1];
     if (/^\d+(\/\d+)?$/.test(l) || (delen.length > 1 && /^[A-Za-z]{1,4}\d+(\/\w+)?$/.test(l))) {
-      nummer = delen.pop().split('/')[0];
+      const [n, t] = delen.pop().split('/');
+      nummer = n;
+      if (/^\d+$/.test(t || '')) totaal = Number(t);
     }
   }
-  return { naam: delen.join(' '), nummer };
+  let rest = ' ' + norm(delen.join(' ')) + ' ', gevonden = [], zeker = false;
+  // setnaam, langste eerst. Een setnaam van 1 woord telt alleen als er nog een kaartnaam overblijft.
+  const opNaam = sets.filter(s => !/^\d+$/.test(s.naam) && norm(s.naam).length >= 4)
+    .sort((a, b) => b.naam.length - a.naam.length);
+  for (const s of opNaam) {
+    const n = ' ' + norm(s.naam) + ' ';
+    if (!rest.includes(n)) continue;
+    const over = rest.replace(n, ' ');
+    if (!n.trim().includes(' ') && !over.trim()) continue;
+    rest = over; gevonden = sets.filter(x => norm(x.naam) === norm(s.naam)); zeker = true;
+    break;
+  }
+  // setcode: in hoofdletters getypt is zeker; kleine letters (3+ tekens) is misschien.
+  if (!gevonden.length) {
+    const woorden = rest.trim().split(/\s+/).filter(Boolean), orig = delen.slice();
+    for (let i = 0; i < orig.length; i++) {
+      const t = orig[i], T = t.toUpperCase();
+      const hits = sets.filter(s => s.code && s.code.toUpperCase() === T);
+      if (!hits.length) continue;
+      const hoofd = t === T && /[A-Z]/.test(t) && t.length >= 2;
+      if (!hoofd && t.length < 3) continue;
+      const anderen = woorden.filter(w => w !== norm(t));
+      gevonden = hits;
+      zeker = hoofd || anderen.length > 0;
+      rest = ' ' + anderen.join(' ') + ' ';
+      break;
+    }
+  }
+  if (!gevonden.length && totaal) gevonden = sets.filter(s => s.aantal === totaal);
+  const over = rest.trim().split(/\s+/).filter(Boolean);
+  const naam = delen.filter(t => { const i = over.indexOf(norm(t)); if (i < 0) return false; over.splice(i, 1); return true; }).join(' ');
+  return { naam, nummer, totaal, sets: gevonden.map(s => s.id), zeker };
 }
 
-// Zet zoekresultaten met een exact passend nummer bovenaan.
-export function rangschik(res, nummer) {
-  if (!nummer) return res;
-  const kaal = s => String(s).replace(/^0+/, '').toLowerCase();
-  const n = kaal(nummer);
-  return [...res].sort((a, b) => (kaal(b.localId) === n) - (kaal(a.localId) === n));
+// Kaarten uit een setlijst filteren op naam (alle woorden) en nummer.
+export function filterKaarten(kaarten, naam, nummer) {
+  const w = norm(naam).split(/\s+/).filter(Boolean), n = nummer ? kaalNr(nummer) : null;
+  return kaarten.filter(c => (!n || kaalNr(c.localId) === n) && w.every(x => norm(c.name).includes(x)));
+}
+
+// Setnummer uit een kaart-id: "sv03.5-001" -> "sv03.5"
+export const setIdVan = kaartId => { const s = String(kaartId ?? ''); const i = s.lastIndexOf('-'); return i > 0 ? s.slice(0, i) : s; };
+
+// Exact passend nummer bovenaan, daarna nieuwste set eerst (datums uit sets.js).
+export function rangschik(res, nummer, datum = {}) {
+  const n = nummer ? kaalNr(nummer) : null;
+  const d = c => datum[setIdVan(c.id)] || '';
+  return [...res].sort((a, b) => (n ? (kaalNr(b.localId) === n) - (kaalNr(a.localId) === n) : 0) || d(b).localeCompare(d(a)));
 }
 
 // Kwartaal van een datum "2026-11-03" -> { jaar: 2026, q: 4 }

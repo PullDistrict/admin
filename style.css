@@ -138,3 +138,5 @@ input::placeholder { color: #6f6b64; }
 .rij.ok .rij-m b { color: var(--dim); }
 .rij.mist .rij-m b { color: var(--rood); }
 .tel-balk { position: fixed; left: 10px; right: 10px; bottom: calc(60px + var(--onder)); z-index: 6; max-width: 700px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--kaart2); border: 1px solid var(--koper); border-radius: 14px; padding: 8px 8px 8px 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, .5); font-size: 14px; }
+.setkeuze { margin-bottom: 10px; }
+.setkeuze .chip { max-width: 100%; }

@@ -15,7 +15,9 @@ Live op https://pulldistrict.github.io/admin
 - Supabase (free), nieuwe tabellen/kolommen krijgen geen automatische grants: altijd `grant ... to authenticated` meegeven. Tabellen leden, items, transacties, kosten, beurzen, ritten, instellingen (sleutel, waarde).
 - Boekingen via RPC's: boek_inkoop, boek_verkoop, boek_trade, boek_afboeking, annuleer_transactie.
 - SQL draait Tom zelf in de Supabase SQL Editor. SQL komt niet in de repo.
-- Kaartgegevens via TCGdex API.
+- Kaartgegevens via TCGdex API (alleen voor kaartgegevens, niet voor prijzen).
+- Sets: vaste lijst in sets.js (alle Engelse sets met code, aantal, releasedatum), gemaakt met `node tools/sets-update.mjs <checkout van tcgdex/cards-database> > sets.js`. Sets die nieuwer zijn dan sets.js komen uit de API (/sets) erbij. Bij een nieuwe set: sets.js opnieuw maken.
+- Kaart zoeken: herkent setcode (OBF), setnaam en nummer/totaal (125/197). Met een gekozen set (zoekscherm of Meer > Alle sets) worden de kaarten van die set geladen en lokaal gefilterd; de set blijft staan voor de volgende kaart.
 - Bij een release: VERSIE in app.js ophogen en CACHE in sw.js ophogen.
 
 ## Btw-regels

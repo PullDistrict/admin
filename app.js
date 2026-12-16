@@ -2,8 +2,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
+import { SETS } from './sets.js';
 
-const VERSIE = '1.8';
+const VERSIE = '1.9';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -45,7 +46,7 @@ const S = {
   betaalwijze: ls.get('pd_betaalwijze', 'kas'),
   beursKeuze: ls.get('pd_beurs', null),
   bon: null, bonUrls: new Map(),
-  sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null),
+  sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null), zoekSet: null, setFilter: '',
 };
 const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten, tellingen: S.tellingen };
 
@@ -64,7 +65,14 @@ const actieveBeurs = () => (S.beursKeuze?.dag === vandaag() && S.beurzen.get(S.b
 const kop = () => { const b = actieveBeurs(); return { datum: b?.datum || vandaag(), beurs_id: b?.id || null, betaalwijze: S.betaalwijze }; };
 const txDatum = id => S.tx.get(id)?.datum;
 const cmUrl = naam => `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(naam || '')}`;
-const setNaam = kaartId => { const s = String(kaartId).slice(0, String(kaartId).lastIndexOf('-')); return S.sets?.map?.[s] || s; };
+// Sets: vaste lijst uit sets.js, aangevuld met sets die de API nieuwer kent.
+const SETMAP = new Map(SETS.map(s => [s.id, s]));
+const setInfo = id => SETMAP.get(id) || { id, naam: S.sets?.map?.[id] || id, code: '', aantal: null, datum: '' };
+const setLabel = s => (s.code ? `${s.naam} (${s.code})` : s.naam);
+const alleSets = () => [...SETS, ...Object.entries(S.sets?.map || {}).filter(([id]) => !SETMAP.has(id)).map(([id, naam]) => ({ id, naam, code: '', aantal: null, datum: '9999', serie: 'Nieuw' }))];
+const setDatums = () => Object.fromEntries(alleSets().map(s => [s.id, s.datum]));
+const setNaam = kaartId => setInfo(C.setIdVan(kaartId)).naam;
+const SETKAARTEN = new Map();
 
 function kiesBeursAuto() {
   if (actieveBeurs()) return;
@@ -188,29 +196,59 @@ async function haal(url) {
   return r.json();
 }
 async function laadSets() {
-  if (S.sets && Date.now() - S.sets.t < 7 * 864e5) return;
+  if (S.sets && Date.now() - S.sets.t < 864e5) return;
   try {
     const sets = await haal(`${API}/sets`);
     S.sets = { t: Date.now(), map: Object.fromEntries(sets.map(s => [s.id, s.name])) };
     ls.set('pd_sets', S.sets);
   } catch (e) { console.warn('sets', e); }
 }
+async function setKaarten(id) {
+  if (!SETKAARTEN.has(id)) {
+    const d = await haal(`${API}/sets/${encodeURIComponent(id)}`);
+    SETKAARTEN.set(id, d.cards || []);
+  }
+  return SETKAARTEN.get(id);
+}
+// Met een gekozen set: direct filteren als de kaarten van die set al geladen zijn.
+function zoekInSet(sh) {
+  const lijst = SETKAARTEN.get(sh.set);
+  if (!lijst) return false;
+  const { naam, nummer } = C.parseZoek(sh.q);
+  sh.res = C.rangschik(C.filterKaarten(lijst, naam, nummer), nummer); sh.fout = null;
+  return true;
+}
 async function zoekKaart() {
   const sh = S.sheet;
-  const { naam, nummer } = C.parseZoek(sh.q);
-  if (!naam && !nummer) return;
+  if (sh.set) {
+    sh.laden = !SETKAARTEN.has(sh.set); sh.fout = null; HER.zoekres();
+    try { await setKaarten(sh.set); zoekInSet(sh); } catch (e) { console.warn(e); sh.fout = 'Deze set laden lukt nu niet. Probeer het zo nog eens.'; }
+    sh.laden = false;
+    if (S.sheet === sh) HER.zoekres();
+    return;
+  }
+  await laadSets();
+  const { naam, nummer, sets, zeker } = C.parseZoek(sh.q, alleSets());
+  if (!naam && !nummer && !sets.length) return;
   sh.laden = true; sh.fout = null; HER.zoekres();
   try {
-    await laadSets();
-    const p = new URLSearchParams();
-    if (naam) p.set('name', naam);
-    if (nummer) p.set('localId', nummer);
-    let res = await haal(`${API}/cards?${p}&pagination:page=1&pagination:itemsPerPage=80`);
-    if (!res.length && naam && nummer) {
-      const kaal = s => String(s).replace(/^0+/, '').toLowerCase();
-      res = (await haal(`${API}/cards?name=${encodeURIComponent(naam)}`)).filter(c => kaal(c.localId) === kaal(nummer));
+    let res = [];
+    if (sets.length) {
+      const lijsten = await Promise.all(sets.slice(0, 8).map(id => setKaarten(id).catch(() => [])));
+      res = C.rangschik(C.filterKaarten(lijsten.flat(), naam, nummer), nummer, setDatums());
     }
-    sh.res = C.rangschik(res, nummer).slice(0, 80);
+    if ((!zeker || !res.length) && (naam || nummer)) {
+      const p = new URLSearchParams();
+      if (naam) p.set('name', naam);
+      if (nummer) p.set('localId', nummer);
+      let los = await haal(`${API}/cards?${p}&pagination:page=1&pagination:itemsPerPage=120`);
+      if (!los.length && naam && nummer) {
+        los = (await haal(`${API}/cards?name=${encodeURIComponent(naam)}`)).filter(c => C.kaalNr(c.localId) === C.kaalNr(nummer));
+      }
+      const al = new Set(res.map(c => c.id));
+      res = [...res, ...C.rangschik(los.filter(c => !al.has(c.id)), nummer, setDatums())];
+    }
+    sh.res = res.slice(0, 120);
   } catch (e) {
     console.warn(e);
     sh.fout = 'Zoeken lukt nu niet. Voeg de kaart handmatig toe.';
@@ -526,6 +564,7 @@ function vMeer() {
   if (S.sub === 'kilometers') return vKilometers();
   if (S.sub === 'inzicht') return vInzicht();
   if (S.sub?.startsWith('telling')) return vTelling();
+  if (S.sub === 'sets') return vSets();
   const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -548,6 +587,7 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="kilometers">Kilometers<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="inzicht">Inzicht: wat verkoopt goed<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="telling">Voorraadtelling${openTelling() ? ' (loopt)' : ''}<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="sets">Alle sets<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -633,6 +673,26 @@ function vBeurs(id) {
 
 // Alleen wie met zijn eigen auto rijdt registreert km. Benzine zit in het km-tarief.
 const ritRij = r => `<button class="rij" data-a="open" data-sheet="rit" data-id="${r.id}"><span class="rij-m"><b>${esc(r.van)} → ${esc(r.naar)}</b><small>${datumNL(r.datum)} · ${esc(lidNaam(r.wie))}${r.doel ? ' · ' + esc(r.doel) : ''}</small></span><span class="rij-r"><b>${C.km(r.km)}</b><small>${C.eur(C.rond(r.km * kmTarief(String(r.datum).slice(0, 4))))}</small></span></button>`;
+
+// --- Alle sets ---
+function vSetLijst() {
+  const w = C.norm(S.setFilter);
+  const telling = {};
+  for (const i of S.items.values()) if (i.status === 'voorraad' && i.set_naam) telling[i.set_naam] = (telling[i.set_naam] || 0) + 1;
+  const lijst = alleSets().filter(st => !w || [st.naam, st.code, st.serie, st.id].some(x => C.norm(x).includes(w)));
+  let serie = null;
+  return lijst.map(st => {
+    const kop = st.serie !== serie ? `<h3 class="sectie">${esc(st.serie || '')}</h3>` : '';
+    serie = st.serie;
+    return `${kop}<button class="rij" data-a="set-open" data-id="${esc(st.id)}"><span class="rij-m"><b>${esc(st.naam)}</b><small>${[st.code, st.aantal && st.aantal + ' kaarten', datumNL(st.datum !== '9999' ? st.datum : '')].filter(Boolean).map(esc).join(' · ')}</small></span><span class="rij-r">${telling[st.naam] ? `<small>${telling[st.naam]} op voorraad</small>` : ''}</span></button>`;
+  }).join('') || '<p class="leeg">Geen set gevonden.</p>';
+}
+function vSets() {
+  return `${terug('Alle sets')}
+    <div class="zoekbalk"><input type="search" data-m="setFilter" data-her="setlijst" value="${esc(S.setFilter)}" placeholder="Zoek op setnaam, code of serie" autocomplete="off"></div>
+    <p class="hint">Tik op een set om de kaarten te zien en ze bij de inkoop te zetten. De gekozen set blijft staan voor de volgende kaart.</p>
+    <div id="setlijst">${vSetLijst()}</div>`;
+}
 
 function vKilometers() {
   const f = S.rf, b = actieveBeurs();
@@ -950,13 +1010,19 @@ function shRegel(sh) {
 function vZoekRes(sh) {
   if (sh.laden) return '<p class="leeg">Zoeken</p>';
   if (sh.fout) return `<p class="leeg">${esc(sh.fout)}</p>`;
-  if (!sh.res) return '<p class="hint">Typ een naam, een nummer of allebei. Voorbeeld: charizard 125</p>';
-  if (!sh.res.length) return '<p class="leeg">Geen kaarten gevonden.</p>';
-  return `<div class="grid">${sh.res.map((c, n) => `<button data-a="kies-kaart" data-n="${n}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(setNaam(c.id))} #${esc(c.localId)}</small></button>`).join('')}</div>`;
+  if (!sh.res) return sh.set ? '' : '<p class="hint">Typ een naam, een nummer of allebei, eventueel met setcode of setnaam. Voorbeelden: charizard 125, charizard OBF 125, pikachu 58/102. Of kies hierboven een set.</p>';
+  if (!sh.res.length) return `<p class="leeg">${sh.set ? 'Niet gevonden in deze set.' : 'Geen kaarten gevonden.'}</p>`;
+  return `${sh.set ? `<p class="som">${sh.res.length} kaarten</p>` : ''}<div class="grid">${sh.res.map((c, n) => { const st = setInfo(C.setIdVan(c.id)); return `<button data-a="kies-kaart" data-n="${n}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(st.code || st.naam)} #${esc(c.localId)}${st.aantal ? '/' + st.aantal : ''}</small>${st.code ? `<small>${esc(st.naam)}</small>` : ''}</button>`; }).join('')}</div>`;
+}
+function setKiezer(sh) {
+  if (sh.set) return `<div class="setkeuze"><button class="chip aan" data-a="zoek-set-weg">Set: ${esc(setLabel(setInfo(sh.set)))} ×</button></div>`;
+  return `<label class="veld setkeuze"><span>Set (optioneel)</span><input list="setopties" data-m="sheet.setq" data-her="setkies" value="${esc(sh.setq || '')}" placeholder="naam of code, bijv. OBF" autocomplete="off"></label>
+    <datalist id="setopties">${alleSets().map(st => `<option value="${esc(setLabel(st))}">${esc(st.serie || '')} · ${esc(String(st.datum || '').slice(0, 4))}</option>`).join('')}</datalist>`;
 }
 function shZoek(sh) {
   return `<h2>Kaart zoeken</h2>
-    <form data-f="zoek" class="rij2 onder"><input type="search" data-m="sheet.q" value="${esc(sh.q)}" placeholder="naam en/of nummer" autocomplete="off" enterkeyhint="search"><button class="knop">Zoek</button></form>
+    ${setKiezer(sh)}
+    <form data-f="zoek" class="rij2 onder"><input type="search" data-m="sheet.q" ${sh.set ? 'data-her="zoeklive"' : ''} value="${esc(sh.q)}" placeholder="${sh.set ? 'nummer of naam' : 'naam en/of nummer'}" autocomplete="off" enterkeyhint="search"><button class="knop">Zoek</button></form>
     <div id="zoekres">${vZoekRes(sh)}</div>
     <button class="knop tweede" data-a="regel" data-doel="${sh.doel}">Niet gevonden? Handmatig toevoegen</button>`;
 }
@@ -1077,12 +1143,33 @@ function herbereken() {
 const HER = {
   lijst: () => { S.toon = 100; const l = $('#lijst'); if (l) l.innerHTML = vLijst(); },
   zoekres: () => { const z = $('#zoekres'); if (z && S.sheet?.type === 'zoek') z.innerHTML = vZoekRes(S.sheet); },
+  zoeklive: () => { const sh = S.sheet; if (sh?.type === 'zoek' && sh.set && zoekInSet(sh)) HER.zoekres(); },
+  setkies: () => {
+    const sh = S.sheet, w = C.norm(sh?.setq);
+    const st = w && alleSets().find(x => C.norm(setLabel(x)) === w || C.norm(x.naam) === w || (w.length >= 3 && C.norm(x.code) === w));
+    if (st) kiesSet(st.id);
+  },
   sheet: () => renderSheet(),
   telling: () => { const el = $('#telling'); if (!el) return; const tmp = document.createElement('div'); tmp.innerHTML = vTelling(); el.replaceWith(tmp.querySelector('#telling')); },
+  setlijst: () => { const l = $('#setlijst'); if (l) l.innerHTML = vSetLijst(); },
 };
 
 // ---------- acties ----------
 function open(type, data = {}) { S.sheet = { type, ...data }; renderSheet(); }
+// Gekozen set blijft staan voor de volgende kaart (handig bij een hele set invoeren).
+function openZoek(doel) {
+  open('zoek', { doel, q: '', res: null, set: S.zoekSet || null, setq: '' });
+  if (S.zoekSet) { if (!zoekInSet(S.sheet)) zoekKaart(); else HER.zoekres(); }
+  $('#sheet-root input[type=search]')?.focus();
+}
+function kiesSet(id) {
+  S.zoekSet = id;
+  const sh = S.sheet;
+  if (sh?.type !== 'zoek') return;
+  sh.set = id; sh.setq = ''; sh.q = ''; sh.res = null;
+  renderSheet(); zoekKaart();
+  $('#sheet-root input[type=search]')?.focus();
+}
 function sluit() { S.sheet = null; renderSheet(); render(); }
 
 const A = {
@@ -1100,12 +1187,11 @@ const A = {
     const { sheet, a, ...data } = d;
     if (sheet === 'item') { const i = S.items.get(d.id); data.prijs = i?.marktwaarde != null ? C.inv(i.marktwaarde) : ''; }
     if (sheet === 'verkoop') data.totaal = '';
-    if (sheet === 'zoek') Object.assign(data, { q: '', res: null });
+    if (sheet === 'zoek') return openZoek(data.doel);
     if (sheet === 'bewerk') { const i = S.items.get(d.id); data.r = { ...i, marktwaarde: C.inv(i.marktwaarde), inkoopprijs: C.inv(i.inkoopprijs) }; for (const k of Object.keys(data.r)) if (data.r[k] == null) data.r[k] = ''; }
     if (sheet === 'afboek' || sheet === 'tx') data.reden = '';
     if (sheet === 'tafrond') Object.assign(data, { reden: `Niet gevonden bij voorraadtelling ${datumNL(openTelling()?.datum)}`, zeker: false });
     open(sheet, data);
-    if (sheet === 'zoek') $('#sheet-root input')?.focus();
   },
 
   // mandje
@@ -1149,18 +1235,20 @@ const A = {
     if (!r.naam.trim()) throw new Error('Vul een naam in');
     if (C.num(r.inkoopprijs) == null) throw new Error(sh.doel === 'trade' ? 'Vul de inruilwaarde in' : 'Vul de inkoopprijs in');
     if (sh.n == null) S[sh.doel].regels.push(r); else S[sh.doel].regels[sh.n] = r;
-    if (volgende) { open('zoek', { doel: sh.doel, q: '', res: null }); render(); $('#sheet-root input')?.focus(); } else sluit();
+    if (volgende) { openZoek(sh.doel); render(); } else sluit();
   },
   trend() { S.sheet.r.marktwaarde = C.inv(S.sheet.r.trend); renderSheet(); },
   cardmarket() { window.open(cmUrl(S.sheet.r.naam), '_blank', 'noopener'); },
+  'zoek-set-weg'() { S.zoekSet = null; const sh = S.sheet; sh.set = null; sh.res = null; renderSheet(); $('#sheet-root input[type=search]')?.focus(); },
+  'set-open'({ id }) { S.zoekSet = id; openZoek('inkoop'); },
   async 'kies-kaart'({ n }) {
     const sh = S.sheet, c = sh.res[Number(n)];
     let d = {};
     try { d = await haal(`${API}/cards/${encodeURIComponent(c.id)}`); } catch (e) { console.warn(e); }
-    const off = d.set?.cardCount?.official;
+    const st = setInfo(d.set?.id || C.setIdVan(c.id)), off = st.aantal || d.set?.cardCount?.official;
     open('regel', {
       doel: sh.doel, n: null,
-      r: { ...legeRegel(), naam: c.name, set_naam: d.set?.name || setNaam(c.id), set_code: d.set?.id || '', nummer: String(c.localId) + (off ? '/' + off : ''), api_bron: 'tcgdex', api_id: c.id, afbeelding_url: c.image ? c.image + '/low.webp' : '', trend: d.pricing?.cardmarket?.trend ?? null },
+      r: { ...legeRegel(), naam: c.name, set_naam: SETMAP.has(st.id) ? st.naam : d.set?.name || st.naam, set_code: d.set?.id || '', nummer: String(c.localId) + (off ? '/' + off : ''), api_bron: 'tcgdex', api_id: c.id, afbeelding_url: c.image ? c.image + '/low.webp' : '', trend: d.pricing?.cardmarket?.trend ?? null },
     });
   },
   'verdeel-bon'({ doel }) {
