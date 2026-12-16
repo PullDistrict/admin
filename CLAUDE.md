@@ -12,7 +12,7 @@ Live op https://pulldistrict.github.io/admin
 
 ## Techniek
 - PWA zonder build: index.html, style.css, app.js (schermen en acties), calc.js (rekenfuncties zonder schermcode), config.js, sw.js.
-- Supabase (free): tabellen leden, items, transacties, kosten, beurzen, instellingen (sleutel, waarde).
+- Supabase (free): tabellen leden, items, transacties, kosten, beurzen, ritten, instellingen (sleutel, waarde).
 - Boekingen via RPC's: boek_inkoop, boek_verkoop, boek_trade, boek_afboeking, annuleer_transactie.
 - SQL draait Tom zelf in de Supabase SQL Editor. SQL komt niet in de repo.
 - Kaartgegevens via TCGdex API.
@@ -30,5 +30,5 @@ Live op https://pulldistrict.github.io/admin
 - Fase 1: klaar (voorraad, inkoop, trade, verkoop, kosten, beurzen, kasboek).
 - Fase 2a: kwartaaloverzicht btw, rubriek 1a en 5b (Meer > Btw-kwartaal).
 - Fase 2b: jaaroverzicht (Meer > Jaaroverzicht, C.jaarOverzicht; km gaan af van het deel van wie reed; omzet, kostprijs, marge, kosten per categorie, km, resultaat, voorraad 31-12 tegen inkoopwaarde, helft per vennoot).
-- Fase 2c: kilometers (tabel ritten, per persoon, tarief per jaar instelbaar).
+- Fase 2c: kilometers (Meer > Kilometers). Tabel ritten (wie = e-mail van lid, status actief/geannuleerd, niet wissen). Tarief per jaar in instellingen.km_tarief, bijv. {"2026": 0.25}. Alleen wie met eigen auto rijdt registreert km.
 - Fase 2d: foto's van bonnen (private bucket, foto verkleinen naar ca 200 KB).
