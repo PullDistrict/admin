@@ -3,8 +3,9 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 import { SETS } from './sets.js';
+import * as PDF from './pdf.js';
 
-const VERSIE = '1.10';
+const VERSIE = '1.11';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -37,7 +38,7 @@ const nieuweKost = () => ({ omschrijving: '', bedrag: '', btw_tarief: '0', categ
 // ---------- toestand ----------
 const S = {
   authKlaar: false, user: null, geladen: false, online: navigator.onLine, fout: null,
-  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), tellingen: new Map(), inst: {},
+  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), tellingen: new Map(), docs: new Map(), inst: {},
   tab: 'voorraad', sub: null,
   zoek: '', fSoort: '', fStatus: 'voorraad', toon: 100,
   mandje: [],
@@ -48,7 +49,7 @@ const S = {
   bon: null, bonUrls: new Map(),
   sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null), zoekSet: null, setFilter: '',
 };
-const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten, tellingen: S.tellingen };
+const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten, tellingen: S.tellingen, documenten: S.docs };
 
 const pak = pad => pad.split('.').reduce((o, k) => o?.[k], S);
 function zet(pad, v) {
@@ -104,15 +105,16 @@ async function alles(tabel, order) {
 }
 
 async function laadAlles() {
-  const [leden, items, tx, kosten, beurzen, inst, ritten, tellingen] = await Promise.all([
+  const [leden, items, tx, kosten, beurzen, inst, ritten, tellingen, docs] = await Promise.all([
     alles('leden', 'email'), alles('items', 'volgnr'), alles('transacties', 'volgnr'),
     alles('kosten', 'volgnr'), alles('beurzen', 'datum'), alles('instellingen', 'sleutel'),
     alles('ritten', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 2c
     alles('tellingen', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 3b
+    alles('documenten', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 3c
   ]);
   S.leden = leden;
   const vul = (m, rijen) => { m.clear(); rijen.forEach(r => m.set(r.id, r)); };
-  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen); vul(S.ritten, ritten); vul(S.tellingen, tellingen);
+  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen); vul(S.ritten, ritten); vul(S.tellingen, tellingen); vul(S.docs, docs);
   S.inst = Object.fromEntries(inst.map(r => [r.sleutel, r.waarde]));
   S.geladen = true;
   S.laatsteLaad = Date.now();
@@ -342,6 +344,7 @@ function renderSheet() {
   document.body.classList.add('sheet-open');
   $('.sheet', root).scrollTop = oud;
   herbereken();
+  initTeken();
 }
 
 let renderTimer;
@@ -575,7 +578,193 @@ async function bonGekozen(input) {
   renderSheet(); render();
 }
 
-const kostRij = k => `<button class="rij" data-a="open" data-sheet="kost" data-id="${k.id}"><span class="rij-m"><b>${esc(k.omschrijving)}</b><small>${datumNL(k.datum)} · ${esc(k.categorie)} · ${k.betaalwijze}${k.bon_pad ? ' · 🧾 bon' : ''}</small></span><span class="rij-r"><b>${C.eur(k.bedrag)}</b><small>${Number(k.btw_tarief) ? 'btw ' + C.eur(k.btw_bedrag) : 'geen btw'}</small></span></button>`;
+// --- Documenten (fase 3c) ---
+// Inkoopverklaring met handtekening: pdf in private bucket `documenten`, gegevens in tabel documenten (alleen insert).
+// Verkoopbon: wordt steeds opnieuw gemaakt uit de transactie, niet bewaard.
+const itemOmschr = i => [i.naam, i.set_naam, i.nummer && '#' + i.nummer, i.conditie, i.taal && i.taal !== 'EN' && i.taal, i.variant, i.grading].filter(Boolean).join(' · ');
+const txItems = (t, kant) => [...S.items.values()].filter(i => i[kant] === t.id);
+const docsVan = t => [...S.docs.values()].filter(d => d.tx_id === t.id).sort((a, b) => a.volgnr - b.volgnr);
+const bedrijf = () => ({ naam: 'PullDistrict VOF', ...(S.inst.bedrijf || {}) });
+function verklaringOntbreekt() {
+  const erin = new Map();
+  for (const i of S.items.values()) if (i.in_tx) erin.set(i.in_tx, (erin.get(i.in_tx) || 0) + Number(i.inkoopprijs || 0));
+  const heeft = new Set([...S.docs.values()].map(d => d.tx_id));
+  return [...S.tx.values()].filter(t => t.status === 'actief' && (t.soort === 'inkoop' || t.soort === 'trade') && (erin.get(t.id) || 0) >= grens() && !heeft.has(t.id))
+    .sort((a, b) => a.volgnr - b.volgnr);
+}
+async function docUrl(pad) {
+  const k = 'doc:' + pad, oud = S.bonUrls.get(k);
+  if (oud && oud.tot > Date.now()) return oud.url;
+  const { data, error } = await sb.storage.from('documenten').createSignedUrl(pad, 3600);
+  if (error) throw new Error('Document ophalen mislukt: ' + error.message);
+  S.bonUrls.set(k, { url: data.signedUrl, tot: Date.now() + 3300 * 1000 });
+  return data.signedUrl;
+}
+function docRij(d) {
+  const c = S.bonUrls.get('doc:' + d.pad);
+  const tekst = `<span class="rij-m"><b>Inkoopverklaring</b><small>${esc(d.naam)} · ${datumNL(d.datum)} · getekend</small></span><span class="rij-r"><b>${C.eur(d.bedrag)}</b><small>${c && c.tot > Date.now() ? 'openen ›' : 'laden'}</small></span>`;
+  if (!c || c.tot <= Date.now()) {
+    docUrl(d.pad).then(() => { if (S.sheet?.type === 'tx') renderSheet(); }).catch(meldFout);
+    return `<div class="rij">${tekst}</div>`;
+  }
+  return `<a class="rij" href="${esc(c.url)}" target="_blank" rel="noopener">${tekst}</a>`;
+}
+function docBlok(t, erin, eruit) {
+  const docs = docsVan(t), inkoop = (t.soort === 'inkoop' || t.soort === 'trade') && erin.length, verkoop = (t.soort === 'verkoop' || t.soort === 'trade') && eruit.length;
+  if (!inkoop && !verkoop) return '';
+  const erinTot = erin.reduce((a, i) => a + Number(i.inkoopprijs || 0), 0);
+  return `<h3>Documenten</h3>
+    ${docs.map(docRij).join('')}
+    ${inkoop && !docs.length && erinTot >= grens() && t.status === 'actief' ? `<p class="waarschuwing">Inkoopverklaring ontbreekt. Verplicht vanaf ${C.eur(grens())}.</p>` : ''}
+    ${inkoop && t.status === 'actief' ? `<button class="knop ${docs.length ? 'tweede' : ''}" data-a="verklaring" data-id="${t.id}">${docs.length ? 'Nieuwe inkoopverklaring' : 'Inkoopverklaring maken'}</button>` : ''}
+    ${verkoop && t.status === 'actief' ? `<button class="knop tweede" data-a="verkoopbon" data-id="${t.id}">Verkoopbon voor de klant</button>` : ''}`;
+}
+
+function openVerklaring(txId) {
+  const t = S.tx.get(txId);
+  if (!t) throw new Error('Transactie niet gevonden');
+  const vorige = docsVan(t).pop();
+  open('verklaring', {
+    id: txId, lijnen: [], gelezen: false,
+    v: { naam: vorige?.naam || t.tegenpartij || '', adres: vorige?.adres || '', postcode_plaats: vorige?.postcode_plaats || '', email: vorige?.email || '', plaats: vorige?.plaats || S.beurzen.get(t.beurs_id)?.plaats || '' },
+  });
+}
+function shVerklaring(sh) {
+  const t = S.tx.get(sh.id);
+  if (!t) return '<p class="leeg">Transactie niet gevonden.</p>';
+  const erin = txItems(t, 'in_tx'), tot = C.rond(erin.reduce((a, i) => a + Number(i.inkoopprijs || 0), 0));
+  const b = bedrijf();
+  return `<h2>Inkoopverklaring</h2>
+    <p class="som">#${t.volgnr} ${TXNAAM[t.soort]} · ${datumNL(t.datum)} · ${erin.length} stuks · ${C.eur(tot)}</p>
+    ${b.adres ? '' : '<p class="waarschuwing">Het bedrijfsadres ontbreekt nog. Vul het in bij Meer > Instellingen, het moet op de verklaring staan.</p>'}
+    <div class="kaart">
+      ${veld('Naam verkoper', 'sheet.v.naam', { attr: 'autocapitalize="words"' })}
+      ${veld('Adres', 'sheet.v.adres', { ph: 'straat en huisnummer' })}
+      ${veld('Postcode en plaats', 'sheet.v.postcode_plaats')}
+      <div class="rij2">${veld('E-mail (optioneel)', 'sheet.v.email', { type: 'email' })}${veld('Plaats inkoop', 'sheet.v.plaats', { ph: 'bijv. Waalwijk' })}</div>
+    </div>
+    <h3>Verklaring verkoper</h3>
+    <p class="hint">De verkoper verklaart dat hij de kaarten als particulier heeft verkocht, zonder btw. Dat hij eigenaar is en de kaarten vrij zijn van rechten van derden. En dat hij ${t.soort === 'trade' ? 'de ruil en eventuele bijbetaling' : 'het bedrag van ' + C.eur(tot)} heeft ontvangen.</p>
+    <label class="vink"><input type="checkbox" data-m="sheet.gelezen" ${sh.gelezen ? 'checked' : ''}> Verkoper heeft de verklaring gelezen</label>
+    <h3>Handtekening verkoper</h3>
+    <canvas id="teken" class="teken" aria-label="Teken hier met je vinger"></canvas>
+    <div class="teken-onder"><small>Teken met je vinger in het vak</small><button class="knop klein tweede" data-a="teken-wis">Opnieuw</button></div>
+    <button class="knop" data-a="verklaring-ok">Ondertekenen en opslaan</button>
+    <p class="hint">De pdf wordt bewaard en is daarna niet meer te wijzigen. Fout gemaakt? Maak een nieuwe verklaring.</p>`;
+}
+
+// Handtekening: lijnen als punten 0..1, zodat ze bij elke schermgrootte opnieuw te tekenen zijn.
+function tekenLijnen(ctx, w, h, lijnen, dik) {
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = dik;
+  for (const l of lijnen) {
+    ctx.beginPath();
+    l.forEach(([x, y], i) => (i ? ctx.lineTo(x * w, y * h) : ctx.moveTo(x * w, y * h)));
+    if (l.length === 1) ctx.lineTo(l[0][0] * w + 0.1, l[0][1] * h);
+    ctx.stroke();
+  }
+}
+function tekenOpnieuw() {
+  const c = $('#teken'), sh = S.sheet;
+  if (!c || !sh) return;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = '#17181A';
+  tekenLijnen(ctx, c.width, c.height, sh.lijnen, 2.5 * (window.devicePixelRatio || 1));
+}
+function initTeken() {
+  const c = $('#teken');
+  if (!c) return;
+  const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+  tekenOpnieuw();
+  let lijn = null;
+  const punt = e => { const b = c.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), Math.min(1, Math.max(0, (e.clientY - b.top) / b.height))]; };
+  c.addEventListener('pointerdown', e => { e.preventDefault(); c.setPointerCapture(e.pointerId); lijn = [punt(e)]; S.sheet.lijnen.push(lijn); tekenOpnieuw(); });
+  c.addEventListener('pointermove', e => { if (!lijn) return; e.preventDefault(); lijn.push(punt(e)); tekenOpnieuw(); });
+  const stop = () => { lijn = null; };
+  c.addEventListener('pointerup', stop); c.addEventListener('pointercancel', stop);
+}
+async function handtekeningJpeg(lijnen) {
+  const w = 900, h = 300, c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); ctx.strokeStyle = '#17181A';
+  tekenLijnen(ctx, w, h, lijnen, 5);
+  const blob = await naarBlob(c, 0.85);
+  return { jpeg: new Uint8Array(await blob.arrayBuffer()), w, h };
+}
+const nuNL = () => new Intl.DateTimeFormat('nl-NL', { timeZone: 'Europe/Amsterdam', dateStyle: 'short', timeStyle: 'short' }).format(new Date());
+const regelVan = (i, k) => ({ omschrijving: itemOmschr(i), aantal: 1, prijs: Number(i[k]) || 0 });
+
+async function verklaringOpslaan() {
+  const sh = S.sheet, t = S.tx.get(sh.id), v = sh.v, leeg = s => String(s ?? '').trim();
+  if (!t) throw new Error('Transactie niet gevonden');
+  if (!leeg(v.naam)) throw new Error('Vul de naam van de verkoper in');
+  if (!leeg(v.adres) || !leeg(v.postcode_plaats)) throw new Error('Vul het adres van de verkoper in');
+  if (!sh.gelezen) throw new Error('Vink aan dat de verkoper de verklaring heeft gelezen');
+  if (!sh.lijnen.some(l => l.length > 2)) throw new Error('Laat de verkoper eerst tekenen');
+  const erin = txItems(t, 'in_tx');
+  const bedrag = C.rond(erin.reduce((a, i) => a + Number(i.inkoopprijs || 0), 0));
+  const datum = t.datum, getekend = nuNL();
+  const bytes = PDF.inkoopverklaring({
+    bedrijf: bedrijf(), nummer: `Transactie #${t.volgnr}`, datum, plaats: leeg(v.plaats),
+    verkoper: { naam: leeg(v.naam), adres: leeg(v.adres), postcode_plaats: leeg(v.postcode_plaats), email: leeg(v.email) },
+    regels: erin.map(i => regelVan(i, 'inkoopprijs')), trade: t.soort === 'trade', betaalwijze: t.betaalwijze,
+    bijbetaling: t.soort === 'trade' ? Math.max(0, -Number(t.bedrag || 0)) : 0,
+    handtekening: await handtekeningJpeg(sh.lijnen), getekend_op: getekend, namens: lidNaam(ikEmail()),
+  });
+  const pad = `${String(datum).slice(0, 4)}/${crypto.randomUUID()}.pdf`;
+  await metSlot(async () => {
+    const { error } = await sb.storage.from('documenten').upload(pad, new Blob([bytes], { type: 'application/pdf' }), { contentType: 'application/pdf', upsert: false });
+    if (error) throw new Error(/bucket/i.test(error.message) ? 'De opslag voor documenten bestaat nog niet. Draai eerst de SQL van fase 3c.' : 'Uploaden mislukt: ' + error.message);
+  });
+  try {
+    await schrijf('documenten', {
+      soort: 'inkoopverklaring', tx_id: t.id, datum, naam: leeg(v.naam), adres: leeg(v.adres), postcode_plaats: leeg(v.postcode_plaats),
+      email: leeg(v.email) || null, plaats: leeg(v.plaats) || null, bedrag, pad, gemaakt_door: ikEmail(),
+    }, null, 'Inkoopverklaring opgeslagen');
+  } catch (e) {
+    throw new Error(/documenten/.test(e.message) ? 'De tabel documenten bestaat nog niet. Draai eerst de SQL van fase 3c.' : e.message);
+  }
+  toonPdf(bytes, `inkoopverklaring-${t.volgnr}-${datum}.pdf`, 'Inkoopverklaring opgeslagen', t.id);
+}
+
+function maakVerkoopbon(txId) {
+  const t = S.tx.get(txId);
+  if (!t) throw new Error('Transactie niet gevonden');
+  const eruit = txItems(t, 'uit_tx'), erin = t.soort === 'trade' ? txItems(t, 'in_tx') : [];
+  const bytes = PDF.verkoopbon({
+    bedrijf: bedrijf(), nummer: `Transactie #${t.volgnr}`, datum: t.datum, klant: t.tegenpartij || '', beurs: S.beurzen.get(t.beurs_id)?.naam || '',
+    verkocht: eruit.map(i => regelVan(i, 'verkoopprijs')), ingeruild: erin.map(i => regelVan(i, 'inkoopprijs')),
+    ontvangen: Number(t.bedrag || 0), betaalwijze: t.betaalwijze, kor: C.korActief(t.datum, korVanaf()),
+  });
+  toonPdf(bytes, `verkoopbon-${t.volgnr}-${t.datum}.pdf`, 'Verkoopbon', t.id);
+}
+function toonPdf(bytes, naam, titel, txId) {
+  if (S.sheet?.type === 'pdf' && S.sheet.url) URL.revokeObjectURL(S.sheet.url);
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  open('pdf', { blob, naam, titel, id: txId, url: URL.createObjectURL(blob) });
+}
+function shPdf(sh) {
+  return `<h2>${esc(sh.titel)}</h2>
+    <p class="som">${esc(sh.naam)} · ${Math.max(1, Math.round(sh.blob.size / 1024))} KB</p>
+    <button class="knop" data-a="pdf-delen">Delen of opslaan</button>
+    <a class="knop tweede" href="${esc(sh.url)}" target="_blank" rel="noopener" download="${esc(sh.naam)}">PDF openen</a>
+    <button class="knop tweede" data-a="pdf-terug" data-id="${sh.id}">Naar de transactie</button>
+    <p class="hint">Met Delen kun je hem mailen, appen of in Bestanden zetten.</p>`;
+}
+async function deelPdf(sh) {
+  const file = new File([sh.blob], sh.naam, { type: 'application/pdf' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: sh.naam }); } catch (e) { if (e.name !== 'AbortError') throw e; }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = sh.url; a.download = sh.naam;
+  document.body.append(a); a.click(); a.remove();
+}
+
+const kostRij = k =>`<button class="rij" data-a="open" data-sheet="kost" data-id="${k.id}"><span class="rij-m"><b>${esc(k.omschrijving)}</b><small>${datumNL(k.datum)} · ${esc(k.categorie)} · ${k.betaalwijze}${k.bon_pad ? ' · 🧾 bon' : ''}</small></span><span class="rij-r"><b>${C.eur(k.bedrag)}</b><small>${Number(k.btw_tarief) ? 'btw ' + C.eur(k.btw_bedrag) : 'geen btw'}</small></span></button>`;
 
 // --- Meer ---
 const txRij = t => `<button class="rij ${t.status === 'geannuleerd' ? 'door' : ''}" data-a="open" data-sheet="tx" data-id="${t.id}"><span class="rij-m"><b>#${t.volgnr} ${TXNAAM[t.soort]}${t.tegenpartij ? ' · ' + esc(t.tegenpartij) : ''}</b><small>${datumNL(t.datum)}${t.betaalwijze ? ' · ' + t.betaalwijze : ''}${t.status === 'geannuleerd' ? ' · geannuleerd' : ''}</small></span><span class="rij-r"><b class="${Number(t.bedrag) < 0 ? 'min' : ''}">${C.eur(t.bedrag)}</b></span></button>`;
@@ -628,8 +817,8 @@ function vMeer() {
 
 // Backup: haalt alles vers op uit Supabase (niet uit het geheugen van de app).
 async function exporteer() {
-  const tabellen = [['items', 'volgnr'], ['transacties', 'volgnr'], ['kosten', 'volgnr'], ['ritten', 'volgnr'], ['beurzen', 'datum'], ['instellingen', 'sleutel'], ['leden', 'email'], ['tellingen', 'volgnr']];
-  const bestanden = await Promise.all(tabellen.map(async ([t, o]) => ({ naam: t + '.csv', tekst: C.csv(await alles(t, o).catch(e => { if (t === 'tellingen') return []; throw e; })) })));
+  const tabellen = [['items', 'volgnr'], ['transacties', 'volgnr'], ['kosten', 'volgnr'], ['ritten', 'volgnr'], ['beurzen', 'datum'], ['instellingen', 'sleutel'], ['leden', 'email'], ['tellingen', 'volgnr'], ['documenten', 'volgnr']];
+  const bestanden = await Promise.all(tabellen.map(async ([t, o]) => ({ naam: t + '.csv', tekst: C.csv(await alles(t, o).catch(e => { if (t === 'tellingen' || t === 'documenten') return []; throw e; })) })));
   const dag = vandaag();
   const naam = `pulldistrict-backup-${dag}.zip`;
   const blob = new Blob([C.zip(bestanden)], { type: 'application/zip' });
@@ -942,13 +1131,14 @@ function vInzicht() {
 
 function vTransacties() {
   const lijst = [...S.tx.values()].sort((a, b) => b.volgnr - a.volgnr);
-  return `${terug('Transacties')}${lijst.slice(0, 200).map(txRij).join('') || '<p class="leeg">Nog geen transacties.</p>'}`;
+  const mist = verklaringOntbreekt();
+  return `${terug('Transacties')}${mist.length ? `<p class="waarschuwing">${mist.length === 1 ? '1 inkoop' : mist.length + ' inkopen'} vanaf ${C.eur(grens())} zonder inkoopverklaring: ${mist.map(t => '#' + t.volgnr).join(', ')}</p>` : ''}${lijst.slice(0, 200).map(txRij).join('') || '<p class="leeg">Nog geen transacties.</p>'}`;
 }
 
 function vInstellingen() {
   const jaar = vandaag().slice(0, 4);
-  if (!S.instEdit) S.instEdit = { kor: korVanaf() || '', kmJaar: jaar, kmTarief: kmTarief(jaar) ? C.inv(kmTarief(jaar)) : '' };
   const b = S.inst.bedrijf || {};
+  if (!S.instEdit) S.instEdit = { kor: korVanaf() || '', kmJaar: jaar, kmTarief: kmTarief(jaar) ? C.inv(kmTarief(jaar)) : '', adres: b.adres || '', postcode_plaats: b.postcode_plaats || '', email: b.email || '' };
   return `${terug('Instellingen')}
     <div class="kaart">
       ${veld('KOR actief vanaf', 'instEdit.kor', { type: 'date' })}
@@ -964,6 +1154,14 @@ function vInstellingen() {
       <p><b>${esc(b.naam || '')}</b></p>
       <p class="hint">KVK ${esc(b.kvk || '')} · btw-id ${esc(b.btw_id || '')}</p>
       <p class="hint">Inkoopverklaring verplicht vanaf ${C.eur(grens())} · margemethode: ${esc(S.inst.marge_methode || '')}</p>
+    </div>
+    <div class="kaart">
+      <p><b>Op documenten</b></p>
+      ${veld('Adres', 'instEdit.adres', { ph: 'straat en huisnummer' })}
+      ${veld('Postcode en plaats', 'instEdit.postcode_plaats')}
+      ${veld('E-mail', 'instEdit.email', { type: 'email', ph: 'info@pulldistrict.nl' })}
+      <p class="hint">Komt bovenaan de inkoopverklaring en de verkoopbon. Een inkoopverklaring moet naam en adres van het bedrijf bevatten.</p>
+      <button class="knop" data-a="boek-bedrijf">Opslaan</button>
     </div>`;
 }
 
@@ -1110,6 +1308,7 @@ function shTx(sh) {
     ${t.notitie ? `<p class="hint">${esc(t.notitie)}</p>` : ''}
     ${t.status === 'geannuleerd' ? `<p class="waarschuwing">Geannuleerd: ${esc(t.geannuleerd_reden || '')}</p>` : ''}
     ${lijst('Eruit', eruit, 'verkoopprijs')}${lijst('Erin', erin, 'inkoopprijs')}
+    ${docBlok(t, erin, eruit)}
     ${t.status === 'actief' ? `<h3>Annuleren</h3>${veld('Reden', 'sheet.reden', { ph: 'bijv. verkeerde prijs' })}<button class="knop gevaar" data-a="annuleer">Transactie annuleren</button><p class="hint">De transactie blijft zichtbaar als geannuleerd. Verkochte kaarten komen terug in de voorraad.</p>` : ''}`;
 }
 
@@ -1134,13 +1333,13 @@ function shRit(sh) {
     ${r.status === 'actief' ? '<button class="knop gevaar" data-a="rit-annuleer">Rit annuleren</button>' : ''}`;
 }
 
-const SHEETS = { tafrond: shTafrond, rit: shRit, item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
+const SHEETS = { verklaring: shVerklaring, pdf: shPdf, tafrond: shTafrond, rit: shRit, item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
 
 // ---------- live berekeningen ----------
 const CALC = {
   mandjeTotaal: () => C.eur(mandjeTotaal()),
   inkoopTotaal: () => C.eur(bonTotaal(S.inkoop)),
-  inkoopGrens: () => (bonTotaal(S.inkoop) >= grens() ? `Vanaf ${C.eur(grens())} is een inkoopverklaring verplicht. Vul de naam van de verkoper in. Het document zelf komt in fase 3.` : ''),
+  inkoopGrens: () => (bonTotaal(S.inkoop) >= grens() ? `Vanaf ${C.eur(grens())} is een inkoopverklaring verplicht. Na het boeken vul je adres in en laat je de verkoper tekenen.` : ''),
   tradeUit: () => C.eur(mandjeTotaal()),
   tradeIn: () => C.eur(bonTotaal(S.trade)),
   tradeSaldo: () => {
@@ -1299,9 +1498,11 @@ const A = {
   async 'boek-inkoop'() {
     const b = S.inkoop, items = regelsNaarItems(b.regels, 'Inkoopprijs');
     if (bonTotaal(b) >= grens() && !b.tegenpartij.trim()) throw new Error(`Vanaf ${C.eur(grens())} is de naam van de verkoper verplicht`);
-    await boek('boek_inkoop', { p_kop: { ...kop(), datum: b.datum || kop().datum, tegenpartij: b.tegenpartij }, p_items: items }, 'Inkoop geboekt');
+    const tot = bonTotaal(b);
+    const txId = await boek('boek_inkoop', { p_kop: { ...kop(), datum: b.datum || kop().datum, tegenpartij: b.tegenpartij }, p_items: items }, 'Inkoop geboekt');
     S.inkoop = nieuweBon();
     render(); window.scrollTo(0, 0);
+    if (tot >= grens() && S.tx.has(txId)) openVerklaring(txId);
   },
   gelijk() {
     if (!S.trade.regels.length) throw new Error('Voeg eerst toe wat erin komt');
@@ -1314,9 +1515,11 @@ const A = {
     if (!t.regels.length) throw new Error('Voeg toe wat erin komt');
     const uit = mandjeItems(), erin = regelsNaarItems(t.regels, 'Inruilwaarde');
     if (bonTotaal(t) >= grens() && !t.tegenpartij.trim()) throw new Error(`Vanaf ${C.eur(grens())} is de naam van de klant verplicht`);
-    await boek('boek_trade', { p_kop: { ...kop(), tegenpartij: t.tegenpartij }, p_uit: uit, p_in: erin }, 'Trade geboekt');
+    const tot = bonTotaal(t);
+    const txId = await boek('boek_trade', { p_kop: { ...kop(), tegenpartij: t.tegenpartij }, p_uit: uit, p_in: erin }, 'Trade geboekt');
     S.mandje = []; S.trade = nieuweBon();
     render(); window.scrollTo(0, 0);
+    if (tot >= grens() && S.tx.has(txId)) openVerklaring(txId);
   },
 
   // items
@@ -1469,6 +1672,18 @@ const A = {
     S.kasEdit = null;
     render();
   },
+  async 'boek-bedrijf'() {
+    const e = S.instEdit, leeg = v => String(v ?? '').trim();
+    await schrijf('instellingen', { waarde: { ...(S.inst.bedrijf || {}), adres: leeg(e.adres), postcode_plaats: leeg(e.postcode_plaats), email: leeg(e.email) } }, 'bedrijf', 'Opgeslagen');
+    render();
+  },
+  // documenten (fase 3c)
+  verklaring({ id }) { openVerklaring(id); },
+  'teken-wis'() { S.sheet.lijnen = []; tekenOpnieuw(); },
+  async 'verklaring-ok'() { await verklaringOpslaan(); },
+  verkoopbon({ id }) { maakVerkoopbon(id); },
+  async 'pdf-delen'() { await deelPdf(S.sheet); },
+  'pdf-terug'({ id }) { open('tx', { id, reden: '' }); },
   async 'boek-kor'() {
     await schrijf('instellingen', { waarde: S.instEdit.kor || null }, 'kor_vanaf', 'Opgeslagen');
     S.instEdit = null;

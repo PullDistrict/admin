@@ -11,8 +11,8 @@ Live op https://pulldistrict.github.io/admin
 - Dit is een publieke repo: geen e-mailadressen, geen SQL-bestanden, geen sleutels. Alleen de publishable key in config.js mag erin.
 
 ## Techniek
-- PWA zonder build: index.html, style.css, app.js (schermen en acties), calc.js (rekenfuncties zonder schermcode), config.js, sw.js.
-- Supabase (free), nieuwe tabellen/kolommen krijgen geen automatische grants: altijd `grant ... to authenticated` meegeven. Tabellen leden, items, transacties, kosten, beurzen, ritten, instellingen (sleutel, waarde).
+- PWA zonder build: index.html, style.css, app.js (schermen en acties), calc.js (rekenfuncties zonder schermcode), pdf.js (pdf's zonder library), config.js, sw.js.
+- Supabase (free), nieuwe tabellen/kolommen krijgen geen automatische grants: altijd `grant ... to authenticated` meegeven. Tabellen leden, items, transacties, kosten, beurzen, ritten, tellingen, documenten, instellingen (sleutel, waarde).
 - Boekingen via RPC's: boek_inkoop, boek_verkoop, boek_trade, boek_afboeking, annuleer_transactie.
 - SQL draait Tom zelf in de Supabase SQL Editor. SQL komt niet in de repo.
 - Kaartgegevens via TCGdex API (alleen voor kaartgegevens, niet voor prijzen).
@@ -38,3 +38,4 @@ Live op https://pulldistrict.github.io/admin
 - Fase 3a: backup (versie 1.6). Meer > Alles exporteren haalt alle tabellen vers op en levert een zip met CSV's (puntkomma, decimale komma, voor Excel NL). Zip en CSV zonder library in calc.js (C.csv, C.zip). Bonfoto's zitten niet in de export.
 - Fase 3d: Meer > Inzicht (versie 1.7, C.inzicht). Marge per soort, per set en per beurs (marge min beurskosten), ligtijd van inkoop tot verkoop, voorraad per leeftijd en winkeldochters (> 60/90/180 dagen). Alleen eigen inkoop- en verkoopprijzen: geen TCGdex-prijzen, Tom prijst op de laagste Cardmarket-prijs.
 - Fase 3b: voorraadtelling (Meer > Voorraadtelling, versie 1.8). Tabel tellingen (item_ids snapshot bij start, gevonden jsonb, resultaat jsonb bij afronden als bewijs, afboek_tx). Vinken via RPC telling_vink (samenvoegen, dus twee telefoons tegelijk). Ontbrekend gaat in één boek_afboeking. Afgeronde tellingen zijn niet meer te wijzigen (update-policy alleen bij status open). C.tellingStand in calc.js.
+- Fase 3c: documenten (versie 1.11). Inkoopverklaring met handtekening (vinger op canvas) bij inkoop en trade: opent vanzelf na boeken vanaf de grens (instellingen.inkoopverklaring_grens, 500), en kan altijd via de transactie. Verplicht: naam en adres verkoper, gelezen-vinkje, handtekening. Pdf via pdf.js (A4, Helvetica, handtekening als JPEG), private bucket `documenten` (pad jaar/uuid.pdf), gegevens in tabel documenten (alleen select en insert, niet wijzigen of wissen). Transacties toont inkopen vanaf de grens zonder verklaring. Verkoopbon voor de klant bij verkoop en trade: steeds opnieuw gemaakt uit de transactie, niet bewaard; tekst margeregeling, of KOR-vrijstelling vanaf kor_vanaf. Bedrijfsadres en e-mail voor documenten in Instellingen (instellingen.bedrijf).

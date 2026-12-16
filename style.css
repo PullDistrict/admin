@@ -152,3 +152,8 @@ input::placeholder { color: #6f6b64; }
 .scan-gelezen { font: 600 13px/1.3 var(--mono); color: var(--dim); }
 .grid button.beste img { outline: 2px solid var(--koper); outline-offset: 2px; }
 .scanknop { margin-bottom: 10px; }
+
+/* documenten (fase 3c) */
+.teken { display: block; width: 100%; aspect-ratio: 3 / 1; background: #fff; border-radius: 12px; border: 2px dashed var(--koper); touch-action: none; cursor: crosshair; }
+.teken-onder { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 8px 0 4px; }
+a.rij { color: inherit; text-decoration: none; }
