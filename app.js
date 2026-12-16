@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.0';
+const VERSIE = '1.1';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -421,6 +421,7 @@ function vMeer() {
   if (S.sub?.startsWith('beurs:')) return vBeurs(S.sub.slice(6));
   if (S.sub === 'transacties') return vTransacties();
   if (S.sub === 'instellingen') return vInstellingen();
+  if (S.sub === 'btw') return vBtw();
   const s = C.saldi(S.tx.values(), S.kosten.values());
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -433,6 +434,7 @@ function vMeer() {
     <div class="menu">
       <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="btw">Btw-kwartaal<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -487,6 +489,45 @@ function vBeurs(id) {
     <h3>Transacties (${tx.length})</h3>
     ${tx.map(txRij).join('') || '<p class="leeg">Nog geen transacties op deze beurs.</p>'}
     ${kosten.length ? `<h3>Kosten</h3>${kosten.map(kostRij).join('')}` : ''}`;
+}
+
+function vBtw() {
+  if (!S.btwJaar) {
+    // standaard het vorige kwartaal: dat is het kwartaal waarvoor je aangifte doet
+    const k = C.kwartaalVan(vandaag());
+    S.btwJaar = String(k.q === 1 ? k.jaar - 1 : k.jaar); S.btwQ = String(k.q === 1 ? 4 : k.q - 1);
+  }
+  const jaren = new Set([String(C.kwartaalVan(vandaag()).jaar), S.btwJaar]);
+  for (const t of S.tx.values()) if (t.datum) jaren.add(String(t.datum).slice(0, 4));
+  const jaar = Number(S.btwJaar), q = Number(S.btwQ);
+  const o = C.kwartaalBtw(jaar, q, [...S.tx.values()], [...S.items.values()], [...S.kosten.values()], korVanaf());
+  const kor = korVanaf();
+  return `${terug('Btw-kwartaal')}
+    ${seg('btwJaar', [...jaren].sort().map(j => [j, j]))}
+    ${seg('btwQ', [['1', 'Q1'], ['2', 'Q2'], ['3', 'Q3'], ['4', 'Q4']])}
+    <p class="som">Aangifte uiterlijk ${datumNL(o.deadline)}</p>
+    ${kor ? `<p class="waarschuwing">KOR actief vanaf ${datumNL(kor)}. Vanaf die datum telt niets meer mee.</p>` : ''}
+    <h3>Rubriek 1a, leveringen 21%</h3>
+    <div class="stats">
+      ${stat('Omzet (grondslag)', C.eur(o.grondslag1a))}${stat('Btw', C.eur(o.btw1a))}
+    </div>
+    <h3>Rubriek 5b, voorbelasting</h3>
+    <div class="stats">
+      ${stat('Btw op kosten', C.eur(o.kostenBtw))}${stat('Btw op inkoop', C.eur(o.inkoopBtw))}
+      ${stat('Totaal 5b', C.eur(o.voorbelasting))}
+    </div>
+    <h3>Saldo</h3>
+    <div class="stats">
+      ${stat(o.saldo >= 0 ? 'Te betalen' : 'Terug te krijgen', C.eur(Math.abs(o.saldo)), 'accent')}
+    </div>
+    <h3>Uitsplitsing</h3>
+    <div class="kaart">
+      <p class="hint">Marge-items: ${o.margeStuks} stuks, verkocht voor ${C.eur(o.margeVerkoop)}, ingekocht voor ${C.eur(o.margeInkoop)}. Alleen de marge per stuk telt, zonder btw.</p>
+      ${o.verliesStuks ? `<p class="hint">${o.verliesStuks} stuks met verlies (${C.eur(o.verlies)}). Verlies mag je niet verrekenen, die tellen als 0.</p>` : ''}
+      <p class="hint">Items met btw-factuur: ${o.btwStuks} stuks verkocht voor ${C.eur(o.btwVerkoop)}. Hier telt de hele verkoop, zonder btw.</p>
+      <p class="hint">Voorbelasting: ${o.kostenAantal} kostenposten met btw, ${o.inkoopBtwStuks} items ingekocht met btw-factuur.</p>
+      <p class="hint">Trades tellen als verkoop. Afboekingen en geannuleerde boekingen tellen niet mee. In de aangifte vul je hele euro's in.</p>
+    </div>`;
 }
 
 function vTransacties() {

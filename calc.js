@@ -149,3 +149,50 @@ export function rangschik(res, nummer) {
   const n = kaal(nummer);
   return [...res].sort((a, b) => (kaal(b.localId) === n) - (kaal(a.localId) === n));
 }
+
+// Kwartaal van een datum "2026-11-03" -> { jaar: 2026, q: 4 }
+export const kwartaalVan = d => ({ jaar: Number(String(d).slice(0, 4)), q: Math.floor((Number(String(d).slice(5, 7)) - 1) / 3) + 1 });
+const inKwartaal = (d, jaar, q) => { if (!d) return false; const k = kwartaalVan(d); return k.jaar === jaar && k.q === q; };
+
+// Btw-aangifte per kwartaal.
+// 1a: marge-items alleen de positieve marge per stuk (verlies niet verrekenen), btw-items de hele verkoop. Excl. btw.
+// 5b: btw op kosten plus btw op inkopen met btw-factuur. Onder de KOR telt niets mee.
+export function kwartaalBtw(jaar, q, txs, items, kosten, korVanaf) {
+  const tx = new Map();
+  for (const t of txs) tx.set(t.id, t);
+  const o = {
+    grondslag1a: 0, btw1a: 0, voorbelasting: 0, kostenBtw: 0, inkoopBtw: 0,
+    margeStuks: 0, margeVerkoop: 0, margeInkoop: 0, verliesStuks: 0, verlies: 0,
+    btwStuks: 0, btwVerkoop: 0, inkoopBtwStuks: 0, kostenAantal: 0,
+  };
+  for (const it of items) {
+    if (it.status === 'vervallen') continue;
+    const inTx = tx.get(it.in_tx);
+    const uit = tx.get(it.uit_tx);
+    if (inTx && inTx.status === 'actief' && it.btw_regime === 'btw' && inKwartaal(inTx.datum, jaar, q) && !korActief(inTx.datum, korVanaf)) {
+      o.inkoopBtw += Number(it.inkoop_btw) || 0; o.inkoopBtwStuks++;
+    }
+    if (!uit || uit.status !== 'actief' || uit.soort === 'afboeking' || !inKwartaal(uit.datum, jaar, q) || korActief(uit.datum, korVanaf)) continue;
+    const r = itemResultaat(it, inTx?.datum, uit.datum, korVanaf);
+    const v = Number(it.verkoopprijs) || 0, i = Number(it.inkoopprijs) || 0;
+    if (it.btw_regime === 'btw') { o.btwStuks++; o.btwVerkoop += v; o.grondslag1a += r.omzet; }
+    else {
+      o.margeStuks++; o.margeVerkoop += v; o.margeInkoop += i;
+      if (v < i) { o.verliesStuks++; o.verlies += i - v; }
+      o.grondslag1a += Math.max(0, v - i) - r.btw;
+    }
+    o.btw1a += r.btw;
+  }
+  for (const k of kosten) {
+    if (k.status !== 'actief' || !inKwartaal(k.datum, jaar, q) || korActief(k.datum, korVanaf)) continue;
+    const b = Number(k.btw_bedrag) || 0;
+    if (b) { o.kostenBtw += b; o.kostenAantal++; }
+  }
+  for (const k of Object.keys(o)) o[k] = rond(o[k]);
+  o.voorbelasting = rond(o.kostenBtw + o.inkoopBtw);
+  o.saldo = rond(o.btw1a - o.voorbelasting);
+  // Uiterlijk de laatste dag van de maand na het kwartaal.
+  const eind = new Date(Date.UTC(jaar, q * 3 + 1, 0));
+  o.deadline = eind.toISOString().slice(0, 10);
+  return o;
+}
