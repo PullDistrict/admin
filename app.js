@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.7';
+const VERSIE = '1.8';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -36,7 +36,7 @@ const nieuweKost = () => ({ omschrijving: '', bedrag: '', btw_tarief: '0', categ
 // ---------- toestand ----------
 const S = {
   authKlaar: false, user: null, geladen: false, online: navigator.onLine, fout: null,
-  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), inst: {},
+  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), tellingen: new Map(), inst: {},
   tab: 'voorraad', sub: null,
   zoek: '', fSoort: '', fStatus: 'voorraad', toon: 100,
   mandje: [],
@@ -47,7 +47,7 @@ const S = {
   bon: null, bonUrls: new Map(),
   sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null),
 };
-const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten };
+const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten, tellingen: S.tellingen };
 
 const pak = pad => pad.split('.').reduce((o, k) => o?.[k], S);
 function zet(pad, v) {
@@ -96,14 +96,15 @@ async function alles(tabel, order) {
 }
 
 async function laadAlles() {
-  const [leden, items, tx, kosten, beurzen, inst, ritten] = await Promise.all([
+  const [leden, items, tx, kosten, beurzen, inst, ritten, tellingen] = await Promise.all([
     alles('leden', 'email'), alles('items', 'volgnr'), alles('transacties', 'volgnr'),
     alles('kosten', 'volgnr'), alles('beurzen', 'datum'), alles('instellingen', 'sleutel'),
     alles('ritten', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 2c
+    alles('tellingen', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 3b
   ]);
   S.leden = leden;
   const vul = (m, rijen) => { m.clear(); rijen.forEach(r => m.set(r.id, r)); };
-  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen); vul(S.ritten, ritten);
+  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen); vul(S.ritten, ritten); vul(S.tellingen, tellingen);
   S.inst = Object.fromEntries(inst.map(r => [r.sleutel, r.waarde]));
   S.geladen = true;
   S.laatsteLaad = Date.now();
@@ -524,6 +525,7 @@ function vMeer() {
   if (S.sub === 'jaar') return vJaar();
   if (S.sub === 'kilometers') return vKilometers();
   if (S.sub === 'inzicht') return vInzicht();
+  if (S.sub?.startsWith('telling')) return vTelling();
   const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -545,6 +547,7 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="jaar">Jaaroverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="kilometers">Kilometers<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="inzicht">Inzicht: wat verkoopt goed<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="telling">Voorraadtelling${openTelling() ? ' (loopt)' : ''}<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -557,8 +560,8 @@ function vMeer() {
 
 // Backup: haalt alles vers op uit Supabase (niet uit het geheugen van de app).
 async function exporteer() {
-  const tabellen = [['items', 'volgnr'], ['transacties', 'volgnr'], ['kosten', 'volgnr'], ['ritten', 'volgnr'], ['beurzen', 'datum'], ['instellingen', 'sleutel'], ['leden', 'email']];
-  const bestanden = await Promise.all(tabellen.map(async ([t, o]) => ({ naam: t + '.csv', tekst: C.csv(await alles(t, o)) })));
+  const tabellen = [['items', 'volgnr'], ['transacties', 'volgnr'], ['kosten', 'volgnr'], ['ritten', 'volgnr'], ['beurzen', 'datum'], ['instellingen', 'sleutel'], ['leden', 'email'], ['tellingen', 'volgnr']];
+  const bestanden = await Promise.all(tabellen.map(async ([t, o]) => ({ naam: t + '.csv', tekst: C.csv(await alles(t, o).catch(e => { if (t === 'tellingen') return []; throw e; })) })));
   const dag = vandaag();
   const naam = `pulldistrict-backup-${dag}.zip`;
   const blob = new Blob([C.zip(bestanden)], { type: 'application/zip' });
@@ -653,6 +656,67 @@ function vKilometers() {
       <button class="knop" data-a="boek-rit">Rit opslaan</button>
     </div>
     ${lijst.slice(0, 200).map(ritRij).join('') || '<p class="leeg">Nog geen ritten.</p>'}`;
+}
+
+// --- Voorraadtelling (fase 3b) ---
+const openTelling = () => [...S.tellingen.values()].find(t => t.status === 'open') || null;
+const geenLocatie = '(geen locatie)';
+const telRij = (r, open) => `<button class="rij ${r.gevonden ? 'ok' : open ? '' : 'mist'}" ${open ? `data-a="tvink" data-id="${r.item.id}"` : ''}>${open ? `<span class="vak">${r.gevonden ? '✓' : ''}</span>` : ''}${plaatje(r.item)}<span class="rij-m"><b>${esc(r.item.naam)}</b><small>${esc(itemSub(r.item))} · #${r.item.volgnr}</small></span><span class="rij-r"><b>${C.eur(r.item.inkoopprijs)}</b><small>${open ? '' : r.gevonden ? 'aanwezig' : 'ontbrak'}</small></span></button>`;
+
+function vTelling() {
+  if (S.sub.startsWith('telling:')) return vTellingKlaar(S.tellingen.get(S.sub.slice(8)));
+  const t = openTelling();
+  const eerder = [...S.tellingen.values()].filter(x => x.status === 'afgerond').sort((a, z) => z.volgnr - a.volgnr);
+  const lijstEerder = eerder.length ? `<h3>Eerdere tellingen</h3>${eerder.map(x => `<button class="rij" data-a="tab" data-tab="meer" data-sub="telling:${x.id}"><span class="rij-m"><b>Telling ${datumNL(x.datum)}</b><small>${esc(lidNaam(x.afgerond_door))} · ${(x.resultaat || []).length} stuks</small></span><span class="rij-r"><b>${(x.resultaat || []).filter(r => !r.gevonden).length} weg</b></span></button>`).join('')}` : '';
+  if (!t) {
+    const n = [...S.items.values()].filter(i => i.status === 'voorraad').length;
+    return `${terug('Voorraadtelling')}
+      <p class="hint">Loop de voorraad per locatie af en vink aan wat er echt ligt. Wat ontbreekt boek je aan het eind in één keer af, met reden. De telling blijft bewaard als bewijs voor de voorraad op 31-12.</p>
+      <p class="hint">Doe de telling als alle kaarten en inkopen in de app staan. Tom en Tim kunnen tegelijk tellen, op twee telefoons.</p>
+      <button class="knop" data-a="telling-start">Telling starten (${n} stuks)</button>
+      ${lijstEerder}`;
+  }
+  const o = C.tellingStand(t, [...S.items.values()]);
+  const woorden = (S.tZoek || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const groepen = new Map();
+  for (const r of o.regels) {
+    const i = r.item;
+    if (S.tMist && r.gevonden) continue;
+    if (woorden.length && !woorden.every(w => `${i.naam} ${i.set_naam || ''} ${i.nummer || ''} ${i.locatie || ''} #${i.volgnr}`.toLowerCase().includes(w))) continue;
+    const k = (i.locatie || '').trim() || geenLocatie;
+    if (!groepen.has(k)) groepen.set(k, []);
+    groepen.get(k).push(r);
+  }
+  const telPer = new Map();
+  for (const r of o.regels) { const k = (r.item.locatie || '').trim() || geenLocatie; const c = telPer.get(k) || [0, 0]; c[1]++; if (r.gevonden) c[0]++; telPer.set(k, c); }
+  const sleutels = [...groepen.keys()].sort((a, z) => (a === geenLocatie) - (z === geenLocatie) || a.localeCompare(z, 'nl'));
+  return `${terug('Voorraadtelling')}
+    <p class="som">Gestart ${datumNL(t.datum)} door ${esc(lidNaam(t.gestart_door))}</p>
+    <div class="stats">${stat('Geteld', `${o.gevonden} / ${o.stuks}`, o.ontbreekt ? '' : 'accent')}${stat('Nog niet gevonden', `${o.ontbreekt} · ${C.eur(o.waardeOntbreekt)}`)}</div>
+    ${o.weg ? `<p class="hint">${o.weg} stuks zijn tijdens de telling verkocht of afgeboekt en tellen niet mee.</p>` : ''}
+    <div class="zoekbalk"><input type="search" data-m="tZoek" data-her="telling" value="${esc(S.tZoek || '')}" placeholder="Zoek op naam, set, nummer of locatie" autocomplete="off"></div>
+    <div class="chips"><button data-a="zet" data-pad="tMist" data-v="${S.tMist ? '' : '1'}" class="chip ${S.tMist ? 'aan' : ''}">Alleen niet gevonden</button></div>
+    <div id="telling">${sleutels.map(k => {
+      const [g, n] = telPer.get(k);
+      return `<div class="tel-kop"><h3 class="${g === n ? 'klaar' : ''}">${esc(k)} · ${g}/${n}</h3>${g < n ? `<button class="knop klein tweede" data-a="tvink-loc" data-loc="${esc(k)}">Alles aanwezig</button>` : ''}</div>${groepen.get(k).map(r => telRij(r, true)).join('')}`;
+    }).join('') || '<p class="leeg">Niets gevonden.</p>'}</div>
+    <button class="knop gevaar" data-a="telling-stop">Telling stoppen zonder afboeken</button>
+    <div class="tel-balk"><span><b>${o.gevonden}/${o.stuks}</b> geteld</span><button class="knop klein" data-a="open" data-sheet="tafrond">Afronden</button></div>
+    ${lijstEerder}`;
+}
+
+function vTellingKlaar(t) {
+  if (!t) return `${terug('Voorraadtelling')}<p class="leeg">Telling niet gevonden.</p>`;
+  const rs = t.resultaat || [], mist = rs.filter(r => !r.gevonden), som = l => C.rond(l.reduce((a, r) => a + (Number(r.inkoopprijs) || 0), 0));
+  const tx = S.tx.get(t.afboek_tx);
+  const alsRij = r => telRij({ item: { ...(S.items.get(r.id) || {}), ...r }, gevonden: r.gevonden }, false);
+  return `<button class="terug" data-a="tab" data-tab="meer" data-sub="telling">‹ Voorraadtelling</button><h1>Telling ${datumNL(t.datum)}</h1>
+    <p class="som">Afgerond ${datumNL(t.afgerond_op)} door ${esc(lidNaam(t.afgerond_door))}</p>
+    <div class="stats">${stat('Aanwezig', `${rs.length - mist.length} · ${C.eur(som(rs.filter(r => r.gevonden)))}`)}${stat('Ontbrak', `${mist.length} · ${C.eur(som(mist))}`)}</div>
+    ${mist.length ? `<p class="hint">Afgeboekt met reden: ${esc(t.reden || '')}${tx ? ` (transactie #${tx.volgnr})` : ''}</p>` : ''}
+    <button class="knop tweede" data-a="telling-csv" data-id="${t.id}">Download als CSV</button>
+    ${mist.length ? `<h3>Ontbrak</h3>${mist.map(alsRij).join('')}` : ''}
+    <h3>Aanwezig</h3>${rs.filter(r => r.gevonden).map(alsRij).join('') || '<p class="leeg">Geen.</p>'}`;
 }
 
 function vBtw() {
@@ -920,6 +984,21 @@ function shAfboek(sh) {
     <button class="knop" data-a="afboek-ok">Afboeken</button>`;
 }
 
+function shTafrond(sh) {
+  const t = openTelling();
+  if (!t) return '<p class="leeg">Er loopt geen telling.</p>';
+  const o = C.tellingStand(t, [...S.items.values()]), mist = o.regels.filter(r => !r.gevonden);
+  return `<h2>Telling afronden</h2>
+    <p class="som">${o.gevonden} van ${o.stuks} stuks gevonden</p>
+    ${mist.length ? `<p class="waarschuwing">${mist.length} stuks niet gevonden, inkoopwaarde ${C.eur(o.waardeOntbreekt)}. Die worden afgeboekt en tellen als verlies.</p>
+    ${mist.slice(0, 40).map(r => `<p class="hint">#${r.item.volgnr} ${esc(r.item.naam)}${r.item.locatie ? ' · ' + esc(r.item.locatie) : ''} · ${C.eur(r.item.inkoopprijs)}</p>`).join('')}
+    ${mist.length > 40 ? `<p class="hint">en nog ${mist.length - 40}</p>` : ''}
+    ${veld('Reden', 'sheet.reden', { ph: 'kwijt bij voorraadtelling' })}` : '<p class="hint">Alles is gevonden. Er wordt niets afgeboekt.</p>'}
+    <label class="vink"><input type="checkbox" data-m="sheet.zeker" ${sh.zeker ? 'checked' : ''}> Ik heb de telling gecontroleerd</label>
+    <button class="knop" data-a="telling-af">${mist.length ? `${mist.length} afboeken en afronden` : 'Afronden'}</button>
+    <p class="hint">Afboeken kun je daarna nog terugdraaien via Transacties (annuleren). De telling zelf blijft bewaard.</p>`;
+}
+
 function shTx(sh) {
   const t = S.tx.get(sh.id);
   if (!t) return '<p class="leeg">Transactie niet gevonden.</p>';
@@ -960,7 +1039,7 @@ function shRit(sh) {
     ${r.status === 'actief' ? '<button class="knop gevaar" data-a="rit-annuleer">Rit annuleren</button>' : ''}`;
 }
 
-const SHEETS = { rit: shRit, item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
+const SHEETS = { tafrond: shTafrond, rit: shRit, item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
 
 // ---------- live berekeningen ----------
 const CALC = {
@@ -999,6 +1078,7 @@ const HER = {
   lijst: () => { S.toon = 100; const l = $('#lijst'); if (l) l.innerHTML = vLijst(); },
   zoekres: () => { const z = $('#zoekres'); if (z && S.sheet?.type === 'zoek') z.innerHTML = vZoekRes(S.sheet); },
   sheet: () => renderSheet(),
+  telling: () => { const el = $('#telling'); if (!el) return; const tmp = document.createElement('div'); tmp.innerHTML = vTelling(); el.replaceWith(tmp.querySelector('#telling')); },
 };
 
 // ---------- acties ----------
@@ -1023,6 +1103,7 @@ const A = {
     if (sheet === 'zoek') Object.assign(data, { q: '', res: null });
     if (sheet === 'bewerk') { const i = S.items.get(d.id); data.r = { ...i, marktwaarde: C.inv(i.marktwaarde), inkoopprijs: C.inv(i.inkoopprijs) }; for (const k of Object.keys(data.r)) if (data.r[k] == null) data.r[k] = ''; }
     if (sheet === 'afboek' || sheet === 'tx') data.reden = '';
+    if (sheet === 'tafrond') Object.assign(data, { reden: `Niet gevonden bij voorraadtelling ${datumNL(openTelling()?.datum)}`, zeker: false });
     open(sheet, data);
     if (sheet === 'zoek') $('#sheet-root input')?.focus();
   },
@@ -1127,6 +1208,52 @@ const A = {
     open('item', { id, prijs: C.num(r.marktwaarde) != null ? C.inv(C.num(r.marktwaarde)) : '' });
     render();
   },
+  // voorraadtelling
+  async 'telling-start'() {
+    if (openTelling()) throw new Error('Er loopt al een telling');
+    const ids = [...S.items.values()].filter(i => i.status === 'voorraad').map(i => i.id);
+    await schrijf('tellingen', { datum: vandaag(), gestart_door: ikEmail(), item_ids: ids, gevonden: {} }, null, 'Telling gestart');
+    render();
+  },
+  tvink({ id }) { return vinkTelling([id], !openTelling()?.gevonden?.[id]); },
+  'tvink-loc'({ loc }) {
+    const t = openTelling();
+    const ids = C.tellingStand(t, [...S.items.values()]).regels.filter(r => !r.gevonden && (((r.item.locatie || '').trim() || geenLocatie) === loc)).map(r => r.item.id);
+    return vinkTelling(ids, true);
+  },
+  async 'telling-stop'() {
+    const t = openTelling();
+    if (!t) return;
+    if (!confirmTekst(t)) return;
+    await schrijf('tellingen', { status: 'geannuleerd' }, t.id, 'Telling gestopt');
+    render();
+  },
+  async 'telling-af'() {
+    const sh = S.sheet, t = openTelling();
+    if (!t) throw new Error('Er loopt geen telling');
+    if (!sh.zeker) throw new Error('Vink eerst aan dat je de telling hebt gecontroleerd');
+    const o = C.tellingStand(t, [...S.items.values()]);
+    const mist = o.regels.filter(r => !r.gevonden).map(r => r.item.id);
+    if (mist.length && !sh.reden.trim()) throw new Error('Geef een reden op');
+    const resultaat = o.regels.map(({ item: i, gevonden }) => ({ id: i.id, volgnr: i.volgnr, naam: i.naam, soort: i.soort, set_naam: i.set_naam, nummer: i.nummer, conditie: i.conditie, taal: i.taal, locatie: i.locatie, inkoopprijs: Number(i.inkoopprijs), gevonden }));
+    let txId = null;
+    if (mist.length) txId = await boek('boek_afboeking', { p_kop: { datum: vandaag(), notitie: sh.reden.trim() }, p_ids: mist }, `${mist.length} afgeboekt`);
+    await schrijf('tellingen', { status: 'afgerond', resultaat, reden: mist.length ? sh.reden.trim() : null, afboek_tx: txId, afgerond_door: ikEmail(), afgerond_op: new Date().toISOString() }, t.id, 'Telling afgerond en bewaard');
+    S.mandje = S.mandje.filter(m => !mist.includes(m.id));
+    S.sheet = null; renderSheet();
+    A.tab({ tab: 'meer', sub: 'telling:' + t.id });
+  },
+  'telling-csv'({ id }) {
+    const t = S.tellingen.get(id), q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const kop = ['volgnr', 'naam', 'soort', 'set', 'nummer', 'conditie', 'taal', 'locatie', 'inkoopprijs', 'aanwezig'];
+    const rijen = (t.resultaat || []).map(r => [r.volgnr, r.naam, r.soort, r.set_naam, r.nummer, r.conditie, r.taal, r.locatie, C.inv(r.inkoopprijs), r.gevonden ? 'ja' : 'nee'].map(q).join(';'));
+    const blob = new Blob(['﻿' + [kop.join(';'), ...rijen].join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = `voorraadtelling-${t.datum}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  },
+
   async 'afboek-ok'() {
     const { id, reden } = S.sheet;
     if (!reden.trim()) throw new Error('Geef een reden op');
@@ -1239,6 +1366,19 @@ function mandjeItems() {
     return { id: m.id, verkoopprijs: prijs };
   });
 }
+
+// Vinken gaat direct (zonder slot), zodat je snel kunt tikken. De database voegt samen, dus twee telefoons tegelijk gaat goed.
+async function vinkTelling(ids, aan) {
+  const t = openTelling();
+  if (!t || !ids.length) return;
+  const oud = { ...(t.gevonden || {}) }, nieuw = { ...oud };
+  ids.forEach(id => { if (aan) nieuw[id] = true; else delete nieuw[id]; });
+  t.gevonden = nieuw;
+  render();
+  const { error } = await sb.rpc('telling_vink', { p_id: t.id, p_items: ids, p_aan: aan });
+  if (error) { t.gevonden = oud; render(); throw new Error('Vinken niet opgeslagen: ' + error.message); }
+}
+const confirmTekst = t => window.confirm(`Telling van ${datumNL(t.datum)} stoppen? Er wordt niets afgeboekt.`);
 
 // ---------- gebeurtenissen ----------
 function meldFout(err) {

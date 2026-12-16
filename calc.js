@@ -378,3 +378,23 @@ export function inzicht(periode, txs, items, beurzen, korVanaf, peil, grens = 90
     dochters: dochters.sort((a, b) => b.dagen - a.dagen),
   };
 }
+
+// Voorraadtelling (fase 3b): wat ligt er, wat ontbreekt.
+// Stuks die tijdens de telling verkocht of afgeboekt zijn tellen niet mee; nieuwe inkoop telt wel mee.
+export function tellingStand(telling, items) {
+  const ids = new Set(telling.item_ids || []);
+  for (const i of items) if (i.status === 'voorraad') ids.add(i.id);
+  const g = telling.gevonden || {}, per = new Map(items.map(i => [i.id, i]));
+  const o = { regels: [], stuks: 0, gevonden: 0, ontbreekt: 0, waardeOntbreekt: 0, weg: 0 };
+  for (const id of ids) {
+    const i = per.get(id);
+    if (!i) continue;
+    if (i.status !== 'voorraad') { o.weg++; continue; }
+    const ok = !!g[id];
+    o.regels.push({ item: i, gevonden: ok });
+    o.stuks++;
+    if (ok) o.gevonden++; else { o.ontbreekt++; o.waardeOntbreekt += Number(i.inkoopprijs) || 0; }
+  }
+  o.waardeOntbreekt = rond(o.waardeOntbreekt);
+  return o;
+}
