@@ -12,7 +12,7 @@ Live op https://pulldistrict.github.io/admin
 
 ## Techniek
 - PWA zonder build: index.html, style.css, app.js (schermen en acties), calc.js (rekenfuncties zonder schermcode), config.js, sw.js.
-- Supabase (free): tabellen leden, items, transacties, kosten, beurzen, ritten, instellingen (sleutel, waarde).
+- Supabase (free), nieuwe tabellen/kolommen krijgen geen automatische grants: altijd `grant ... to authenticated` meegeven. Tabellen leden, items, transacties, kosten, beurzen, ritten, instellingen (sleutel, waarde).
 - Boekingen via RPC's: boek_inkoop, boek_verkoop, boek_trade, boek_afboeking, annuleer_transactie.
 - SQL draait Tom zelf in de Supabase SQL Editor. SQL komt niet in de repo.
 - Kaartgegevens via TCGdex API.
@@ -31,4 +31,4 @@ Live op https://pulldistrict.github.io/admin
 - Fase 2a: kwartaaloverzicht btw, rubriek 1a en 5b (Meer > Btw-kwartaal).
 - Fase 2b: jaaroverzicht (Meer > Jaaroverzicht, C.jaarOverzicht; km gaan af van het deel van wie reed; omzet, kostprijs, marge, kosten per categorie, km, resultaat, voorraad 31-12 tegen inkoopwaarde, helft per vennoot).
 - Fase 2c: kilometers (Meer > Kilometers). Tabel ritten (wie = e-mail van lid, status actief/geannuleerd, niet wissen). Tarief per jaar in instellingen.km_tarief, bijv. {"2026": 0.25}. Alleen wie met eigen auto rijdt registreert km.
-- Fase 2d: foto's van bonnen (private bucket, foto verkleinen naar ca 200 KB).
+- Fase 2d: bonnen en facturen bij kosten (versie 1.5). Private bucket `bonnen`, pad jaar/uuid.jpg|pdf in kosten.bon_pad. Foto's worden in de browser verkleind tot max 200 KB JPEG, PDF tot 2 MB ongewijzigd. Geen update/delete-policies: bonnen blijven 7 jaar bewaard, een nieuwe bon komt ernaast. Tonen via signed URL (1 uur).

@@ -121,3 +121,10 @@ input::placeholder { color: #6f6b64; }
 .laden .mark { width: 56px; height: 56px; }
 @media (min-width: 560px) { .grid { grid-template-columns: repeat(5, 1fr); } }
 @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }
+
+/* bonnen (fase 2d) */
+.bonknop { cursor: pointer; }
+.bonvoorbeeld { display: flex; align-items: center; gap: 12px; margin: 10px 0 4px; padding: 8px; border: 1px solid var(--lijn); border-radius: 12px; background: var(--bg); }
+.bonvoorbeeld img, .bonpdf { width: 48px; height: 64px; object-fit: cover; border-radius: 6px; background: var(--kaart2); flex: none; }
+.bonpdf { display: flex; align-items: center; justify-content: center; font: 800 12px/1 var(--mono); color: var(--koper); }
+.bonfoto { display: block; width: 100%; max-height: 70vh; object-fit: contain; border-radius: 12px; background: #fff; }

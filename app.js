@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.4';
+const VERSIE = '1.5';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -44,6 +44,7 @@ const S = {
   login: { email: '', wachtwoord: '', fout: '' },
   betaalwijze: ls.get('pd_betaalwijze', 'kas'),
   beursKeuze: ls.get('pd_beurs', null),
+  bon: null, bonUrls: new Map(),
   sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null),
 };
 const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten };
@@ -408,13 +409,106 @@ function vKosten() {
       <div class="rij2">${kies('Categorie', 'kf.categorie', CATS)}${veld('Datum', 'kf.datum', { type: 'date' })}</div>
       <div class="veld"><span>Betaald uit</span>${seg('kf.betaalwijze', BETAAL)}</div>
       ${b ? `<label class="vink"><input type="checkbox" data-m="kf.beurs" ${f.beurs ? 'checked' : ''}> Hoort bij ${esc(b.naam)}</label>` : ''}
+      ${bonKiezer()}
       <p class="hint" data-calc="kostenBtw"></p>
       <button class="knop" data-a="boek-kosten">Kosten opslaan</button>
     </div>
     <p class="som">${jaar}: ${C.eur(ditJaar.reduce((a, k) => a + Number(k.bedrag), 0))} in ${ditJaar.length} posten</p>
     ${lijst.slice(0, 150).map(kostRij).join('') || '<p class="leeg">Nog geen kosten.</p>'}`;
 }
-const kostRij = k => `<button class="rij" data-a="open" data-sheet="kost" data-id="${k.id}"><span class="rij-m"><b>${esc(k.omschrijving)}</b><small>${datumNL(k.datum)} · ${esc(k.categorie)} · ${k.betaalwijze}</small></span><span class="rij-r"><b>${C.eur(k.bedrag)}</b><small>${Number(k.btw_tarief) ? 'btw ' + C.eur(k.btw_bedrag) : 'geen btw'}</small></span></button>`;
+// --- Bonnen (fase 2d) ---
+const BON_MAX = 200 * 1024, PDF_MAX = 2 * 1024 * 1024;
+const bonInput = doel => `<input type="file" accept="image/*,application/pdf" data-bon="${doel}" hidden>`;
+function bonKiezer() {
+  const b = S.bon;
+  if (!b) return `<label class="knop tweede bonknop">${bonInput('kf')}📷 Foto van bon of factuur</label>`;
+  return `<div class="bonvoorbeeld">${b.type === 'application/pdf' ? `<span class="bonpdf">PDF</span>` : `<img src="${b.url}" alt="Bon">`}
+    <span class="rij-m"><b>${b.type === 'application/pdf' ? esc(b.naam) : 'Foto van bon of factuur'}</b><small>${Math.round(b.blob.size / 1024)} KB</small></span>
+    <button class="x" data-a="bon-weg" aria-label="Bon weghalen">×</button></div>`;
+}
+function laadImg(file) {
+  return new Promise((ok, nee) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); ok(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); nee(new Error('Deze foto kan niet worden gelezen')); };
+    img.src = url;
+  });
+}
+const naarBlob = (c, q) => new Promise(ok => c.toBlob(ok, 'image/jpeg', q));
+// Verkleint een foto tot een JPEG van hooguit ca 200 KB.
+async function verklein(file) {
+  const img = await laadImg(file);
+  let schaal = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+  for (let poging = 0; poging < 8; poging++) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * schaal));
+    c.height = Math.max(1, Math.round(img.naturalHeight * schaal));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    for (const q of [0.82, 0.72, 0.62, 0.52]) {
+      const blob = await naarBlob(c, q);
+      if (blob && blob.size <= BON_MAX) return blob;
+    }
+    schaal *= 0.8;
+  }
+  throw new Error('Foto kon niet klein genoeg worden gemaakt');
+}
+async function maakBon(file) {
+  if (file.type === 'application/pdf') {
+    if (file.size > PDF_MAX) throw new Error('PDF is groter dan 2 MB');
+    return { blob: file, type: 'application/pdf', naam: file.name || 'bon.pdf' };
+  }
+  if (file.type && !file.type.startsWith('image/')) throw new Error('Kies een foto of PDF');
+  return { blob: await verklein(file), type: 'image/jpeg', naam: 'bon.jpg' };
+}
+async function uploadBon(bon, datum) {
+  const pad = `${String(datum || vandaag()).slice(0, 4)}/${crypto.randomUUID()}.${bon.type === 'application/pdf' ? 'pdf' : 'jpg'}`;
+  const { error } = await sb.storage.from('bonnen').upload(pad, bon.blob, { contentType: bon.type, upsert: false });
+  if (error) throw new Error('Bon uploaden mislukt: ' + error.message);
+  return pad;
+}
+function zetBon(bon) {
+  if (S.bon?.url) URL.revokeObjectURL(S.bon.url);
+  S.bon = bon ? { ...bon, url: bon.type === 'application/pdf' ? null : URL.createObjectURL(bon.blob) } : null;
+}
+async function bonUrl(pad) {
+  const oud = S.bonUrls.get(pad);
+  if (oud && oud.tot > Date.now()) return oud.url;
+  const { data, error } = await sb.storage.from('bonnen').createSignedUrl(pad, 3600);
+  if (error) throw new Error('Bon ophalen mislukt: ' + error.message);
+  S.bonUrls.set(pad, { url: data.signedUrl, tot: Date.now() + 3300 * 1000 });
+  return data.signedUrl;
+}
+function bonBlok(k) {
+  const pad = k.bon_pad;
+  const knop = k.status === 'actief' ? `<label class="knop tweede bonknop">${bonInput('kost')}📷 ${pad ? 'Andere bon of factuur' : 'Bon of factuur toevoegen'}</label>` : '';
+  if (!pad) return `<h3>Bon of factuur</h3><p class="hint">Nog geen bon of factuur bij deze post.</p>${knop}`;
+  const c = S.bonUrls.get(pad);
+  if (!c || c.tot <= Date.now()) {
+    bonUrl(pad).then(() => { if (S.sheet?.type === 'kost') renderSheet(); }).catch(meldFout);
+    return `<h3>Bon of factuur</h3><p class="hint">Bon laden...</p>${knop}`;
+  }
+  const inhoud = pad.endsWith('.pdf')
+    ? `<a class="knop tweede" href="${esc(c.url)}" target="_blank" rel="noopener">PDF openen</a>`
+    : `<a href="${esc(c.url)}" target="_blank" rel="noopener"><img class="bonfoto" src="${esc(c.url)}" alt="Bon"></a>`;
+  return `<h3>Bon of factuur</h3>${inhoud}${knop}`;
+}
+async function bonGekozen(input) {
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const bon = await maakBon(file);
+  if (input.dataset.bon === 'kf') { zetBon(bon); render(); return; }
+  const k = S.kosten.get(S.sheet?.id);
+  if (!k) return;
+  await metSlot(async () => { k._pad = await uploadBon(bon, k.datum); });
+  const pad = k._pad; delete k._pad;
+  await schrijf('kosten', { bon_pad: pad }, k.id, 'Bon opgeslagen');
+  renderSheet(); render();
+}
+
+const kostRij = k => `<button class="rij" data-a="open" data-sheet="kost" data-id="${k.id}"><span class="rij-m"><b>${esc(k.omschrijving)}</b><small>${datumNL(k.datum)} · ${esc(k.categorie)} · ${k.betaalwijze}${k.bon_pad ? ' · 🧾 bon' : ''}</small></span><span class="rij-r"><b>${C.eur(k.bedrag)}</b><small>${Number(k.btw_tarief) ? 'btw ' + C.eur(k.btw_bedrag) : 'geen btw'}</small></span></button>`;
 
 // --- Meer ---
 const txRij = t => `<button class="rij ${t.status === 'geannuleerd' ? 'door' : ''}" data-a="open" data-sheet="tx" data-id="${t.id}"><span class="rij-m"><b>#${t.volgnr} ${TXNAAM[t.soort]}${t.tegenpartij ? ' · ' + esc(t.tegenpartij) : ''}</b><small>${datumNL(t.datum)}${t.betaalwijze ? ' · ' + t.betaalwijze : ''}${t.status === 'geannuleerd' ? ' · geannuleerd' : ''}</small></span><span class="rij-r"><b class="${Number(t.bedrag) < 0 ? 'min' : ''}">${C.eur(t.bedrag)}</b></span></button>`;
@@ -776,6 +870,7 @@ function shKost(sh) {
   return `<h2>${esc(k.omschrijving)}</h2>
     <p class="som">#${k.volgnr} · ${datumNL(k.datum)} · ${esc(k.categorie)}${beurs ? ' · ' + esc(beurs.naam) : ''}</p>
     <div class="stats">${stat('Bedrag incl.', C.eur(k.bedrag))}${stat('Waarvan btw', C.eur(k.btw_bedrag))}${stat('Betaald uit', k.betaalwijze)}${stat('Status', k.status)}</div>
+    ${bonBlok(k)}
     ${k.status === 'actief' ? '<button class="knop gevaar" data-a="kost-annuleer">Kostenpost annuleren</button>' : ''}`;
 }
 
@@ -975,14 +1070,18 @@ const A = {
     const f = S.kf, bedrag = C.num(f.bedrag), b = actieveBeurs();
     if (!f.omschrijving.trim()) throw new Error('Vul een omschrijving in');
     if (bedrag == null || bedrag <= 0) throw new Error('Vul het bedrag in');
+    let bon_pad = null;
+    if (S.bon) await metSlot(async () => { bon_pad = await uploadBon(S.bon, f.datum || vandaag()); });
     await schrijf('kosten', {
       omschrijving: f.omschrijving.trim(), categorie: f.categorie, bedrag, btw_tarief: Number(f.btw_tarief),
       btw_bedrag: C.btwUit(bedrag, f.btw_tarief), betaalwijze: f.betaalwijze, datum: f.datum || vandaag(),
-      beurs_id: b && f.beurs ? b.id : null,
+      beurs_id: b && f.beurs ? b.id : null, ...(bon_pad ? { bon_pad } : {}),
     }, null, 'Kosten opgeslagen');
+    zetBon(null);
     S.kf = { ...nieuweKost(), categorie: f.categorie, betaalwijze: f.betaalwijze };
     render();
   },
+  'bon-weg'() { zetBon(null); render(); },
   async 'kost-annuleer'() { await schrijf('kosten', { status: 'geannuleerd' }, S.sheet.id, 'Kostenpost geannuleerd'); sluit(); },
 
   // ritten
@@ -1079,6 +1178,10 @@ document.addEventListener('input', e => {
   zet(pad, t.type === 'checkbox' ? t.checked : t.value);
   if (t.dataset.her) HER[t.dataset.her]?.();
   herbereken();
+});
+document.addEventListener('change', async e => {
+  if (!e.target.dataset?.bon) return;
+  try { await bonGekozen(e.target); } catch (err) { meldFout(err); }
 });
 document.addEventListener('focusout', () => {
   if (S.dirty) setTimeout(() => { if (S.dirty) planRender(); }, 60);
