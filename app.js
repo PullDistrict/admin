@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.1';
+const VERSIE = '1.2';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -30,22 +30,23 @@ const MARK = `<svg class="mark" viewBox="0 0 600 600" fill="none" stroke-width="
 
 const legeRegel = () => ({ soort: 'single', naam: '', set_naam: '', set_code: '', nummer: '', taal: 'EN', conditie: 'NM', variant: '', grading: '', api_bron: '', api_id: '', afbeelding_url: '', marktwaarde: '', inkoopprijs: '', aantal: '1', btw_regime: 'marge', locatie: '', notitie: '', trend: null });
 const nieuweBon = () => ({ tegenpartij: '', datum: '', totaal: '', regels: [] });
+const nieuweRit = () => ({ datum: '', van: 'Loon op Zand', naar: '', km: '', retour: true, doel: '', wie: '', beurs: true });
 const nieuweKost = () => ({ omschrijving: '', bedrag: '', btw_tarief: '0', categorie: CATS[0], datum: '', betaalwijze: 'bunq', beurs: true, leverancier: '' });
 
 // ---------- toestand ----------
 const S = {
   authKlaar: false, user: null, geladen: false, online: navigator.onLine, fout: null,
-  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), inst: {},
+  leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), inst: {},
   tab: 'voorraad', sub: null,
   zoek: '', fSoort: '', fStatus: 'voorraad', toon: 100,
   mandje: [],
-  inkoop: nieuweBon(), trade: nieuweBon(), kf: nieuweKost(), bf: { naam: '', datum: '', plaats: '', begin_kas: '' },
+  inkoop: nieuweBon(), trade: nieuweBon(), kf: nieuweKost(), rf: nieuweRit(), bf: { naam: '', datum: '', plaats: '', begin_kas: '' },
   login: { email: '', wachtwoord: '', fout: '' },
   betaalwijze: ls.get('pd_betaalwijze', 'kas'),
   beursKeuze: ls.get('pd_beurs', null),
   sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null),
 };
-const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen };
+const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten };
 
 const pak = pad => pad.split('.').reduce((o, k) => o?.[k], S);
 function zet(pad, v) {
@@ -54,6 +55,9 @@ function zet(pad, v) {
   ks.reduce((o, k) => o[k], S)[l] = v;
 }
 const korVanaf = () => S.inst.kor_vanaf || null;
+const kmTarief = jaar => Number(S.inst.km_tarief?.[jaar]) || 0;
+const ikEmail = () => S.user?.email?.toLowerCase() || '';
+const lidNaam = email => S.leden.find(l => l.email === email)?.naam || email || '';
 const grens = () => Number(S.inst.inkoopverklaring_grens) || 500;
 const actieveBeurs = () => (S.beursKeuze?.dag === vandaag() && S.beurzen.get(S.beursKeuze.id)) || null;
 const kop = () => { const b = actieveBeurs(); return { datum: b?.datum || vandaag(), beurs_id: b?.id || null, betaalwijze: S.betaalwijze }; };
@@ -91,13 +95,14 @@ async function alles(tabel, order) {
 }
 
 async function laadAlles() {
-  const [leden, items, tx, kosten, beurzen, inst] = await Promise.all([
+  const [leden, items, tx, kosten, beurzen, inst, ritten] = await Promise.all([
     alles('leden', 'email'), alles('items', 'volgnr'), alles('transacties', 'volgnr'),
     alles('kosten', 'volgnr'), alles('beurzen', 'datum'), alles('instellingen', 'sleutel'),
+    alles('ritten', 'volgnr').catch(() => []), // tabel bestaat pas na de SQL van fase 2c
   ]);
   S.leden = leden;
   const vul = (m, rijen) => { m.clear(); rijen.forEach(r => m.set(r.id, r)); };
-  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen);
+  vul(S.items, items); vul(S.tx, tx); vul(S.kosten, kosten); vul(S.beurzen, beurzen); vul(S.ritten, ritten);
   S.inst = Object.fromEntries(inst.map(r => [r.sleutel, r.waarde]));
   S.geladen = true;
   S.laatsteLaad = Date.now();
@@ -422,6 +427,7 @@ function vMeer() {
   if (S.sub === 'transacties') return vTransacties();
   if (S.sub === 'instellingen') return vInstellingen();
   if (S.sub === 'btw') return vBtw();
+  if (S.sub === 'kilometers') return vKilometers();
   const s = C.saldi(S.tx.values(), S.kosten.values());
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -435,6 +441,7 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="btw">Btw-kwartaal<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="kilometers">Kilometers<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -464,6 +471,7 @@ function vBeurs(id) {
   const act = actieveBeurs()?.id === id;
   const tx = [...S.tx.values()].filter(t => t.beurs_id === id).sort((a, z) => z.volgnr - a.volgnr);
   const kosten = [...S.kosten.values()].filter(k => k.beurs_id === id && k.status === 'actief');
+  const ritten = [...S.ritten.values()].filter(r => r.beurs_id === id && r.status === 'actief');
   if (S.beursEdit?.id !== id) S.beursEdit = { id, eind_kas: b.eind_kas == null ? '' : C.inv(b.eind_kas) };
   return `<button class="terug" data-a="tab" data-tab="meer" data-sub="beurzen">‹ Beurzen</button>
     <h1>${esc(b.naam)}</h1>
@@ -488,7 +496,35 @@ function vBeurs(id) {
     </div>
     <h3>Transacties (${tx.length})</h3>
     ${tx.map(txRij).join('') || '<p class="leeg">Nog geen transacties op deze beurs.</p>'}
-    ${kosten.length ? `<h3>Kosten</h3>${kosten.map(kostRij).join('')}` : ''}`;
+    ${kosten.length ? `<h3>Kosten</h3>${kosten.map(kostRij).join('')}` : ''}
+    ${ritten.length ? `<h3>Ritten</h3>${ritten.map(ritRij).join('')}` : ''}`;
+}
+
+// Alleen wie met zijn eigen auto rijdt registreert km. Benzine zit in het km-tarief.
+const ritRij = r => `<button class="rij" data-a="open" data-sheet="rit" data-id="${r.id}"><span class="rij-m"><b>${esc(r.van)} → ${esc(r.naar)}</b><small>${datumNL(r.datum)} · ${esc(lidNaam(r.wie))}${r.doel ? ' · ' + esc(r.doel) : ''}</small></span><span class="rij-r"><b>${C.km(r.km)}</b><small>${C.eur(C.rond(r.km * kmTarief(String(r.datum).slice(0, 4))))}</small></span></button>`;
+
+function vKilometers() {
+  const f = S.rf, b = actieveBeurs();
+  if (!f.datum) f.datum = kop().datum;
+  if (!f.wie) f.wie = ikEmail();
+  if (!f.naar && b?.plaats) f.naar = b.plaats;
+  const jaar = vandaag().slice(0, 4), tarief = kmTarief(jaar);
+  const lijst = [...S.ritten.values()].filter(r => r.status === 'actief').sort((a, z) => (z.datum > a.datum ? 1 : z.datum < a.datum ? -1 : z.volgnr - a.volgnr));
+  const tot = C.kmTotalen(lijst, jaar);
+  const wie = [...new Set([...S.leden.map(l => l.email), ...Object.keys(tot)])];
+  return `${terug('Kilometers')}
+    <div class="stats">${wie.map(e => stat(esc(lidNaam(e)) + ' ' + jaar, `${C.km(tot[e] || 0)} · ${C.eur(C.rond((tot[e] || 0) * tarief))}`)).join('')}</div>
+    <p class="hint">${tarief ? `Tarief ${jaar}: ${C.eur(tarief)} per km. Alleen wie met zijn eigen auto rijdt. Benzine niet als kosten invoeren, die zit in dit tarief.` : `Nog geen km-tarief voor ${jaar}. Stel het in bij Instellingen.`}</p>
+    <div class="kaart">
+      <div class="rij2">${veld('Datum', 'rf.datum', { type: 'date' })}${kies('Wie reed', 'rf.wie', S.leden.map(l => [l.email, l.naam]))}</div>
+      <div class="rij2">${veld('Van', 'rf.van')}${veld('Naar', 'rf.naar', { ph: 'plaats of adres' })}</div>
+      <div class="rij2">${veld('Km enkele reis', 'rf.km', { dec: 1 })}${veld('Doel', 'rf.doel', { ph: b ? b.naam : 'bijv. beurs, inkoop' })}</div>
+      <label class="vink"><input type="checkbox" data-m="rf.retour" ${f.retour ? 'checked' : ''}> Heen en terug (km x2)</label>
+      ${b ? `<label class="vink"><input type="checkbox" data-m="rf.beurs" ${f.beurs ? 'checked' : ''}> Hoort bij ${esc(b.naam)}</label>` : ''}
+      <p class="hint" data-calc="ritBedrag"></p>
+      <button class="knop" data-a="boek-rit">Rit opslaan</button>
+    </div>
+    ${lijst.slice(0, 200).map(ritRij).join('') || '<p class="leeg">Nog geen ritten.</p>'}`;
 }
 
 function vBtw() {
@@ -536,13 +572,19 @@ function vTransacties() {
 }
 
 function vInstellingen() {
-  if (!S.instEdit) S.instEdit = { kor: korVanaf() || '' };
+  const jaar = vandaag().slice(0, 4);
+  if (!S.instEdit) S.instEdit = { kor: korVanaf() || '', kmJaar: jaar, kmTarief: kmTarief(jaar) ? C.inv(kmTarief(jaar)) : '' };
   const b = S.inst.bedrijf || {};
   return `${terug('Instellingen')}
     <div class="kaart">
       ${veld('KOR actief vanaf', 'instEdit.kor', { type: 'date' })}
       <p class="hint">Leeg laten zolang je btw-aangifte doet. Vanaf deze datum rekent de app geen btw meer.</p>
       <button class="knop" data-a="boek-kor">Opslaan</button>
+    </div>
+    <div class="kaart">
+      <div class="rij2">${veld('Km-tarief jaar', 'instEdit.kmJaar', { attr: 'inputmode="numeric" maxlength="4"' })}${veld('Euro per km', 'instEdit.kmTarief', { dec: 1, ph: '0,25' })}</div>
+      <p class="hint">${Object.entries(S.inst.km_tarief || {}).sort().map(([j, t]) => `${j}: ${C.eur(t)}`).join(' · ') || 'Nog geen tarieven.'}</p>
+      <button class="knop" data-a="boek-kmtarief">Tarief opslaan</button>
     </div>
     <div class="kaart">
       <p><b>${esc(b.naam || '')}</b></p>
@@ -685,7 +727,17 @@ function shKost(sh) {
     ${k.status === 'actief' ? '<button class="knop gevaar" data-a="kost-annuleer">Kostenpost annuleren</button>' : ''}`;
 }
 
-const SHEETS = { item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
+function shRit(sh) {
+  const r = S.ritten.get(sh.id);
+  if (!r) return '<p class="leeg">Niet gevonden.</p>';
+  const beurs = S.beurzen.get(r.beurs_id);
+  return `<h2>${esc(r.van)} → ${esc(r.naar)}</h2>
+    <p class="som">#${r.volgnr} · ${datumNL(r.datum)}${beurs ? ' · ' + esc(beurs.naam) : ''}${r.doel ? ' · ' + esc(r.doel) : ''}</p>
+    <div class="stats">${stat('Km', C.km(r.km))}${stat('Bedrag', C.eur(C.rond(r.km * kmTarief(String(r.datum).slice(0, 4)))))}${stat('Gereden door', esc(lidNaam(r.wie)))}${stat('Status', r.status)}</div>
+    ${r.status === 'actief' ? '<button class="knop gevaar" data-a="rit-annuleer">Rit annuleren</button>' : ''}`;
+}
+
+const SHEETS = { rit: shRit, item: shItem, verkoop: shVerkoop, regel: shRegel, zoek: shZoek, bewerk: shBewerk, afboek: shAfboek, tx: shTx, kost: shKost };
 
 // ---------- live berekeningen ----------
 const CALC = {
@@ -697,6 +749,12 @@ const CALC = {
   tradeSaldo: () => {
     const s = C.rond(mandjeTotaal() - bonTotaal(S.trade));
     return s === 0 ? 'Gelijk oversteken, geen bijbetaling' : s > 0 ? `Klant betaalt bij: ${C.eur(s)}` : `Wij betalen bij: ${C.eur(-s)}`;
+  },
+  ritBedrag: () => {
+    const k = C.num(S.rf.km);
+    if (k == null || k <= 0) return '';
+    const tot = S.rf.retour ? k * 2 : k, t = kmTarief(String(S.rf.datum || vandaag()).slice(0, 4));
+    return `${C.km(tot)}${t ? ' = ' + C.eur(C.rond(tot * t)) : ''}`;
   },
   kostenBtw: () => {
     const b = C.num(S.kf.bedrag), t = Number(S.kf.btw_tarief);
@@ -874,6 +932,28 @@ const A = {
     render();
   },
   async 'kost-annuleer'() { await schrijf('kosten', { status: 'geannuleerd' }, S.sheet.id, 'Kostenpost geannuleerd'); sluit(); },
+
+  // ritten
+  async 'boek-rit'() {
+    const f = S.rf, k = C.num(f.km), b = actieveBeurs();
+    if (!f.van.trim() || !f.naar.trim()) throw new Error('Vul van en naar in');
+    if (k == null || k <= 0) throw new Error('Vul het aantal km in');
+    if (!f.wie) throw new Error('Kies wie er reed');
+    await schrijf('ritten', {
+      datum: f.datum || vandaag(), van: f.van.trim(), naar: f.naar.trim(), km: C.rond(f.retour ? k * 2 : k),
+      doel: f.doel.trim() || (b && f.beurs ? b.naam : null), wie: f.wie, beurs_id: b && f.beurs ? b.id : null,
+    }, null, 'Rit opgeslagen');
+    S.rf = { ...nieuweRit(), van: f.van, wie: f.wie, retour: f.retour };
+    render();
+  },
+  async 'rit-annuleer'() { await schrijf('ritten', { status: 'geannuleerd' }, S.sheet.id, 'Rit geannuleerd'); sluit(); },
+  async 'boek-kmtarief'() {
+    const j = String(S.instEdit.kmJaar).trim(), t = C.num(S.instEdit.kmTarief);
+    if (!/^\d{4}$/.test(j)) throw new Error('Vul een jaartal in');
+    if (t == null || t < 0 || t > 5) throw new Error('Vul een tarief in, bijv. 0,25');
+    await schrijf('instellingen', { waarde: { ...(S.inst.km_tarief || {}), [j]: t } }, 'km_tarief', 'Tarief opgeslagen');
+    render();
+  },
 
   // beurzen
   async 'boek-beurs'() {
