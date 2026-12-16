@@ -195,6 +195,8 @@ export function kwartaalBtw(jaar, q, txs, items, kosten, korVanaf) {
   const eind = new Date(Date.UTC(jaar, q * 3 + 1, 0));
   o.deadline = eind.toISOString().slice(0, 10);
   return o;
+}
+
 // ---------- kilometers (fase 2c) ----------
 export const km = n => `${new Intl.NumberFormat('nl-NL', { maximumFractionDigits: 1 }).format(Number(n) || 0)} km`;
 
