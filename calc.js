@@ -149,3 +149,16 @@ export function rangschik(res, nummer) {
   const n = kaal(nummer);
   return [...res].sort((a, b) => (kaal(b.localId) === n) - (kaal(a.localId) === n));
 }
+
+// ---------- kilometers (fase 2c) ----------
+export const km = n => `${new Intl.NumberFormat('nl-NL', { maximumFractionDigits: 1 }).format(Number(n) || 0)} km`;
+
+// Totaal km per persoon (e-mail) in een jaar, alleen actieve ritten.
+export function kmTotalen(ritten, jaar) {
+  const uit = {};
+  for (const r of ritten) {
+    if (r.status !== 'actief' || !String(r.datum).startsWith(String(jaar))) continue;
+    uit[r.wie] = rond((uit[r.wie] || 0) + Number(r.km));
+  }
+  return uit;
+}
