@@ -310,3 +310,71 @@ export function zip(bestanden, d = new Date()) {
   for (const b of alle) { uit.set(b, o); o += b.length; }
   return uit;
 }
+
+// ---------- inzicht (fase 3d) ----------
+// Dagen tussen twee datums "2026-01-01" en "2026-02-01" -> 31
+export const dagenTussen = (a, b) => Math.round((Date.parse(String(b).slice(0, 10)) - Date.parse(String(a).slice(0, 10))) / 86400000);
+
+// Wat verkoopt goed. Alleen echte verkopen en trades met een actieve boeking, geen afboekingen.
+// periode: jaar als "2026", of "alles". Geen marktprijzen van buiten: alles komt uit eigen inkoop en verkoop.
+// Ligtijd = dagen tussen inkoop en verkoop. Winkeldochters = nog op voorraad en langer dan grens dagen binnen.
+export function inzicht(periode, txs, items, beurzen, korVanaf, peil, grens = 90) {
+  const tx = new Map();
+  for (const t of txs) tx.set(t.id, t);
+  const isAct = t => t && t.status === 'actief';
+  const inPer = d => periode === 'alles' || String(d).startsWith(String(periode));
+  const leeg = () => ({ stuks: 0, omzet: 0, kostprijs: 0, marge: 0, verlies: 0, dagen: 0, dagenN: 0 });
+  const tel = (g, r, dagen) => {
+    g.stuks++; g.omzet += r.omzet; g.kostprijs += r.kostprijs; g.marge += r.winst;
+    if (r.winst < 0) g.verlies++;
+    if (dagen != null) { g.dagen += dagen; g.dagenN++; }
+  };
+  const totaal = leeg(), perSoort = {}, perSet = {}, perBeurs = {}, ligDagen = [];
+  const dochters = [];
+  const voorraad = { '0-30': [0, 0], '31-90': [0, 0], '91-180': [0, 0], '180+': [0, 0] };
+  for (const it of items) {
+    if (it.status === 'vervallen') continue;
+    const inTx = tx.get(it.in_tx), uit = tx.get(it.uit_tx);
+    const inDatum = isAct(inTx) ? String(inTx.datum) : null;
+    if (it.status === 'voorraad' && inDatum && !isAct(uit)) {
+      const d = Math.max(0, dagenTussen(inDatum, peil));
+      const b = d <= 30 ? '0-30' : d <= 90 ? '31-90' : d <= 180 ? '91-180' : '180+';
+      voorraad[b][0]++; voorraad[b][1] += Number(it.inkoopprijs) || 0;
+      if (d > grens) dochters.push({ id: it.id, dagen: d, sinds: inDatum });
+      continue;
+    }
+    if (!isAct(uit) || uit.soort === 'afboeking' || !inPer(uit.datum)) continue;
+    const r = itemResultaat(it, inDatum, uit.datum, korVanaf);
+    const dagen = inDatum ? Math.max(0, dagenTussen(inDatum, uit.datum)) : null;
+    if (dagen != null) ligDagen.push(dagen);
+    const soort = it.soort || 'overig';
+    const set = String(it.set_naam || '').trim() || '(geen set)';
+    const beurs = uit.beurs_id || '';
+    tel(totaal, r, dagen);
+    tel(perSoort[soort] ||= leeg(), r, dagen);
+    tel(perSet[set] ||= leeg(), r, dagen);
+    tel(perBeurs[beurs] ||= leeg(), r, dagen);
+  }
+  const af = (sleutel, g) => ({
+    sleutel, stuks: g.stuks, omzet: rond(g.omzet), kostprijs: rond(g.kostprijs), marge: rond(g.marge), verlies: g.verlies,
+    pct: g.kostprijs > 0 ? Math.round((g.marge / g.kostprijs) * 100) : null,
+    perStuk: g.stuks ? rond(g.marge / g.stuks) : 0,
+    ligtijd: g.dagenN ? Math.round(g.dagen / g.dagenN) : null,
+  });
+  const lijst = o => Object.entries(o).map(([k, g]) => af(k, g)).sort((a, b) => b.marge - a.marge);
+  // Beurzen: ook dagen zonder verkoop tellen mee als ze in de periode vallen, plus beurskosten.
+  const bz = new Map();
+  for (const b of beurzen) bz.set(b.id, b);
+  const beursLijst = lijst(perBeurs).map(x => ({ ...x, beurs: bz.get(x.sleutel) || null }));
+  for (const b of beurzen) if (inPer(b.datum) && !perBeurs[b.id]) beursLijst.push({ ...af(b.id, leeg()), beurs: b });
+  ligDagen.sort((a, b) => a - b);
+  return {
+    totaal: af('totaal', totaal),
+    perSoort: lijst(perSoort),
+    perSet: lijst(perSet),
+    perBeurs: beursLijst,
+    ligtijdMediaan: ligDagen.length ? ligDagen[Math.floor((ligDagen.length - 1) / 2)] : null,
+    voorraad: Object.entries(voorraad).map(([band, [stuks, w]]) => ({ band, stuks, inkoop: rond(w) })),
+    dochters: dochters.sort((a, b) => b.dagen - a.dagen),
+  };
+}

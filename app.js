@@ -3,7 +3,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 
-const VERSIE = '1.6';
+const VERSIE = '1.7';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -523,6 +523,7 @@ function vMeer() {
   if (S.sub === 'btw') return vBtw();
   if (S.sub === 'jaar') return vJaar();
   if (S.sub === 'kilometers') return vKilometers();
+  if (S.sub === 'inzicht') return vInzicht();
   const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
@@ -543,6 +544,7 @@ function vMeer() {
       <button data-a="tab" data-tab="meer" data-sub="btw">Btw-kwartaal<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="jaar">Jaaroverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="kilometers">Kilometers<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="inzicht">Inzicht: wat verkoopt goed<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="instellingen">Instellingen<i>›</i></button>
       <button data-a="uitloggen">Uitloggen${ik ? ' (' + esc(ik.naam) + ')' : ''}<i>›</i></button>
     </div>
@@ -735,6 +737,55 @@ function vJaar() {
     </div>
     <p class="hint">Alles wat voor of op 31-12 binnenkwam en toen nog niet verkocht, geruild of afgeboekt was. Bij items met btw-factuur zonder de teruggevraagde btw.</p>
     <p class="hint">Bedragen zijn zonder btw die je terugvraagt of afdraagt. Benzine zit in de km-aftrek. Geannuleerde boekingen tellen niet mee.</p>`;
+}
+
+// Fase 3d: wat verkoopt goed. Alleen eigen inkoop- en verkoopprijzen, geen prijzen van TCGdex.
+const pct = x => (x.pct == null ? '' : ` · ${x.pct}%`);
+const lig = d => (d == null ? '?' : d === 1 ? '1 dag' : d + ' dagen');
+const inzRij = (titel, x, extra = '') => `<div class="rij"><span class="rij-m"><b>${titel}</b><small>${x.stuks} st · omzet ${C.eur(x.omzet)} · ligt ${lig(x.ligtijd)}${x.verlies ? ` · ${x.verlies} met verlies` : ''}${extra}</small></span><span class="rij-r"><b class="${x.marge < 0 ? 'min' : ''}">${C.eur(x.marge)}</b><small>${C.eur(x.perStuk)}/st${pct(x)}</small></span></div>`;
+
+function vInzicht() {
+  if (!S.inzPer) S.inzPer = vandaag().slice(0, 4);
+  if (!S.inzSets) S.inzSets = 'top';
+  if (!S.inzGrens) S.inzGrens = '90';
+  const jaren = new Set([vandaag().slice(0, 4)]);
+  for (const t of S.tx.values()) if (t.datum) jaren.add(String(t.datum).slice(0, 4));
+  const txs = [...S.tx.values()], items = [...S.items.values()], kosten = [...S.kosten.values()], beurzen = [...S.beurzen.values()];
+  const o = C.inzicht(S.inzPer, txs, items, beurzen, korVanaf(), vandaag(), Number(S.inzGrens));
+  const soortNaam = k => SOORTEN.find(s => s[0] === k)?.[1] || k;
+  // beurzen: marge min de kosten van die dag (tafel, parkeren), gesorteerd op wat er overblijft
+  const bl = o.perBeurs.map(x => {
+    if (!x.beurs) return { ...x, naam: 'Buiten beurzen', sub: 'online, thuis, zonder beurs', kosten: 0, rest: x.marge };
+    const k = C.beursOverzicht(x.beurs, txs, items, kosten, korVanaf()).kostenNetto;
+    return { ...x, naam: x.beurs.naam, sub: datumNL(x.beurs.datum), kosten: k, rest: C.rond(x.marge - k) };
+  }).sort((a, b) => b.rest - a.rest);
+  const sets = S.inzSets === 'top' ? o.perSet.slice(0, 10) : o.perSet;
+  const dochters = o.dochters.map(d => ({ ...d, i: S.items.get(d.id) })).filter(d => d.i);
+  const vastIn = dochters.reduce((a, d) => a + (Number(d.i.inkoopprijs) || 0), 0);
+  return `${terug('Inzicht')}
+    ${seg('inzPer', [...[...jaren].sort().map(j => [j, j]), ['alles', 'Alles']])}
+    <h3>Verkocht${S.inzPer === 'alles' ? '' : ' in ' + esc(S.inzPer)}</h3>
+    <div class="stats">
+      ${stat('Stuks', o.totaal.stuks)}${stat('Marge', C.eur(o.totaal.marge), 'accent')}
+      ${stat('Marge op inkoop', o.totaal.pct == null ? '?' : o.totaal.pct + '%')}${stat('Ligtijd (mediaan)', lig(o.ligtijdMediaan))}
+    </div>
+    <p class="hint">Marge is verkoop min btw min inkoop, per stuk. Trades tellen als verkoop. Ligtijd is van inkoop tot verkoop.</p>
+    <h3>Per soort</h3>
+    ${o.perSoort.map(x => inzRij(esc(soortNaam(x.sleutel)), x)).join('') || '<p class="leeg">Nog niets verkocht.</p>'}
+    <h3>Per set (${o.perSet.length})</h3>
+    ${o.perSet.length > 10 ? seg('inzSets', [['top', 'Top 10'], ['alles', 'Alle sets']]) : ''}
+    ${sets.map(x => inzRij(esc(x.sleutel), x)).join('') || '<p class="leeg">Nog niets verkocht.</p>'}
+    ${S.inzSets === 'top' && o.perSet.length > 10 ? `<p class="hint">Slechtste set: ${esc(o.perSet.at(-1).sleutel)} (${C.eur(o.perSet.at(-1).marge)}).</p>` : ''}
+    <h3>Per beurs</h3>
+    ${bl.map(x => `<div class="rij"><span class="rij-m"><b>${esc(x.naam)}</b><small>${esc(x.sub)} · ${x.stuks} st · marge ${C.eur(x.marge)}${x.kosten ? ' · kosten ' + C.eur(x.kosten) : ''}</small></span><span class="rij-r"><b class="${x.rest < 0 ? 'min' : ''}">${C.eur(x.rest)}</b><small>${x.stuks ? C.eur(x.perStuk) + '/st' : 'niets verkocht'}</small></span></div>`).join('') || '<p class="leeg">Nog geen beurzen.</p>'}
+    <p class="hint">Bovenaan de beurs die na tafel en andere beurskosten het meeste overhoudt. Kilometers tellen hier niet mee.</p>
+    <h3>Voorraad, hoe lang binnen</h3>
+    <div class="stats">${o.voorraad.map(v => stat(v.band + ' dagen', `${v.stuks} st · ${C.eur(v.inkoop)}`, v.band === '180+' && v.stuks ? 'accent' : '')).join('')}</div>
+    <h3>Winkeldochters (${dochters.length})</h3>
+    ${seg('inzGrens', [['60', '> 60 d'], ['90', '> 90 d'], ['180', '> 180 d']])}
+    ${dochters.length ? `<p class="som">${dochters.length} items · inkoop ${C.eur(vastIn)} staat stil</p>` : ''}
+    ${dochters.slice(0, 100).map(d => `<button class="rij" data-a="open" data-sheet="item" data-id="${d.id}">${plaatje(d.i)}<span class="rij-m"><b>${esc(d.i.naam)}</b><small>${esc(itemSub(d.i)) || esc(soortNaam(d.i.soort))} · sinds ${datumNL(d.sinds)}</small></span><span class="rij-r"><b>${d.dagen} d</b><small>in ${C.eur(d.i.inkoopprijs)}</small></span></button>`).join('') || `<p class="leeg">Niets ligt langer dan ${esc(S.inzGrens)} dagen.</p>`}
+    ${dochters.length > 100 ? `<p class="hint">En nog ${dochters.length - 100} meer.</p>` : ''}`;
 }
 
 function vTransacties() {
