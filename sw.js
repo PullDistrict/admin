@@ -1,6 +1,6 @@
 // Eerst het netwerk (zodat je altijd de nieuwste versie krijgt), anders de laatst bewaarde kopie.
-const CACHE = 'pd-admin-v10';
-const SHELL = ['./', './index.html', './style.css', './app.js', './calc.js', './sets.js', './config.js', './manifest.webmanifest', './icon-192.png'];
+const CACHE = 'pd-admin-v11';
+const SHELL = ['./', './index.html', './style.css', './app.js', './calc.js', './sets.js', './scan.js', './config.js', './manifest.webmanifest', './icon-192.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

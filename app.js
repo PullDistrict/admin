@@ -4,7 +4,7 @@ import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import * as C from './calc.js';
 import { SETS } from './sets.js';
 
-const VERSIE = '1.9';
+const VERSIE = '1.10';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -257,6 +257,34 @@ async function zoekKaart() {
   if (S.sheet === sh) HER.zoekres();
 }
 
+// Na een scan: kaarten met dit nummer in de kandidaat-sets, beste naam bovenaan.
+// Precies één kaart: meteen door naar het invulscherm.
+async function zoekScan(doel, r) {
+  open('zoek', { doel, q: r.label, res: null, set: null, setq: '', laden: true, scan: r });
+  const sh = S.sheet;
+  try {
+    let res = [];
+    if (r.sets.length) {
+      const lijsten = await Promise.all(r.sets.slice(0, 12).map(id => setKaarten(id).catch(() => [])));
+      res = C.filterKaarten(lijsten.flat(), '', r.nummer);
+    }
+    if (!res.length) res = await haal(`${API}/cards?localId=${encodeURIComponent(r.nummer)}&pagination:page=1&pagination:itemsPerPage=120`).catch(() => []);
+    for (const c of res) c.score = r.naamTekst ? C.naamScore(c.name, r.naamTekst) : 0;
+    const datum = setDatums();
+    res.sort((a, b) => b.score - a.score || (datum[C.setIdVan(b.id)] || '').localeCompare(datum[C.setIdVan(a.id)] || ''));
+    // Als de naam duidelijk past, alleen de kaarten met die naam houden.
+    if (res.length > 1 && res[0].score >= 0.75) res = res.filter(c => c.score >= res[0].score - 0.15);
+    sh.res = res;
+  } catch (e) {
+    console.warn(e);
+    sh.fout = 'Zoeken lukt nu niet. Typ de naam erbij of voeg de kaart handmatig toe.';
+  }
+  sh.laden = false;
+  if (S.sheet !== sh) return;
+  if (sh.res?.length === 1) return A['kies-kaart']({ n: 0 });
+  HER.zoekres();
+}
+
 // ---------- bouwstenen voor schermen ----------
 const veld = (label, pad, o = {}) => `<label class="veld ${o.kl || ''}"><span>${label}</span><input data-m="${pad}" value="${esc(pak(pad) ?? '')}" ${o.type ? `type="${o.type}"` : ''} ${o.dec ? 'inputmode="decimal"' : ''} ${o.ph ? `placeholder="${esc(o.ph)}"` : ''} ${o.attr || ''} autocomplete="off"></label>`;
 const kies = (label, pad, opties, attr = '') => `<label class="veld"><span>${label}</span><select data-m="${pad}" ${attr}>${opties.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}" ${String(pak(pad) ?? '') === String(v) ? 'selected' : ''}>${esc(t)}</option>`; }).join('')}</select></label>`;
@@ -392,7 +420,7 @@ function mandjeRegel(m, n) {
 function vBon(doel) {
   return S[doel].regels.map((r, n) => `<div class="regel"><button class="regel-k" data-a="regel" data-doel="${doel}" data-n="${n}">${plaatje(r)}<span class="rij-m"><b>${(parseInt(r.aantal, 10) || 1) > 1 ? esc(r.aantal) + '× ' : ''}${esc(r.naam)}</b><small>${esc([r.set_naam, r.nummer && '#' + r.nummer, r.conditie, r.btw_regime === 'btw' && 'btw-factuur'].filter(Boolean).join(' · '))}</small></span><span class="rij-r"><b>${C.num(r.inkoopprijs) == null ? 'prijs?' : C.eur(C.num(r.inkoopprijs))}</b><small>markt ${C.eur(C.num(r.marktwaarde)) || '?'}</small></span></button><button class="x" data-a="regel-del" data-doel="${doel}" data-n="${n}" aria-label="Verwijder">×</button></div>`).join('');
 }
-const bonKnoppen = doel => `<div class="knoppen"><button class="knop tweede" data-a="open" data-sheet="zoek" data-doel="${doel}">+ Kaart zoeken</button><button class="knop tweede" data-a="regel" data-doel="${doel}">+ Handmatig</button></div>`;
+const bonKnoppen = doel => `<button class="knop scanknop" data-a="scan" data-doel="${doel}">Scan kaart met camera</button><div class="knoppen"><button class="knop tweede" data-a="open" data-sheet="zoek" data-doel="${doel}">+ Kaart zoeken</button><button class="knop tweede" data-a="regel" data-doel="${doel}">+ Handmatig</button></div>`;
 
 function vInkoop() {
   const b = S.inkoop;
@@ -1008,11 +1036,11 @@ function shRegel(sh) {
 }
 
 function vZoekRes(sh) {
-  if (sh.laden) return '<p class="leeg">Zoeken</p>';
+  if (sh.laden) return `<p class="leeg">${sh.scan ? `Kaarten zoeken voor ${esc(sh.scan.label)}` : 'Zoeken'}</p>`;
   if (sh.fout) return `<p class="leeg">${esc(sh.fout)}</p>`;
   if (!sh.res) return sh.set ? '' : '<p class="hint">Typ een naam, een nummer of allebei, eventueel met setcode of setnaam. Voorbeelden: charizard 125, charizard OBF 125, pikachu 58/102. Of kies hierboven een set.</p>';
   if (!sh.res.length) return `<p class="leeg">${sh.set ? 'Niet gevonden in deze set.' : 'Geen kaarten gevonden.'}</p>`;
-  return `${sh.set ? `<p class="som">${sh.res.length} kaarten</p>` : ''}<div class="grid">${sh.res.map((c, n) => { const st = setInfo(C.setIdVan(c.id)); return `<button data-a="kies-kaart" data-n="${n}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(st.code || st.naam)} #${esc(c.localId)}${st.aantal ? '/' + st.aantal : ''}</small>${st.code ? `<small>${esc(st.naam)}</small>` : ''}</button>`; }).join('')}</div>`;
+  return `${sh.set ? `<p class="som">${sh.res.length} kaarten</p>` : ''}${sh.scan && sh.res.length > 1 ? '<p class="hint">Meerdere kaarten passen. Tik de goede aan.</p>' : ''}<div class="grid">${sh.res.map((c, n) => { const st = setInfo(C.setIdVan(c.id)); return `<button data-a="kies-kaart" data-n="${n}" class="${sh.scan && n === 0 && sh.res.length > 1 && c.score >= 0.6 ? 'beste' : ''}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(st.code || st.naam)} #${esc(c.localId)}${st.aantal ? '/' + st.aantal : ''}</small>${st.code ? `<small>${esc(st.naam)}</small>` : ''}</button>`; }).join('')}</div>`;
 }
 function setKiezer(sh) {
   if (sh.set) return `<div class="setkeuze"><button class="chip aan" data-a="zoek-set-weg">Set: ${esc(setLabel(setInfo(sh.set)))} ×</button></div>`;
@@ -1021,6 +1049,7 @@ function setKiezer(sh) {
 }
 function shZoek(sh) {
   return `<h2>Kaart zoeken</h2>
+    ${sh.scan ? `<p class="scan-gelezen">Gescand: ${esc(sh.scan.label)}${sh.scan.naamTekst ? ` · ${esc(sh.scan.naamTekst.slice(0, 40))}` : ''}</p><button class="knop tweede scanknop" data-a="scan" data-doel="${sh.doel}">Opnieuw scannen</button>` : `<button class="knop tweede scanknop" data-a="scan" data-doel="${sh.doel}">Scan kaart met camera</button>`}
     ${setKiezer(sh)}
     <form data-f="zoek" class="rij2 onder"><input type="search" data-m="sheet.q" ${sh.set ? 'data-her="zoeklive"' : ''} value="${esc(sh.q)}" placeholder="${sh.set ? 'nummer of naam' : 'naam en/of nummer'}" autocomplete="off" enterkeyhint="search"><button class="knop">Zoek</button></form>
     <div id="zoekres">${vZoekRes(sh)}</div>
@@ -1187,7 +1216,7 @@ const A = {
     const { sheet, a, ...data } = d;
     if (sheet === 'item') { const i = S.items.get(d.id); data.prijs = i?.marktwaarde != null ? C.inv(i.marktwaarde) : ''; }
     if (sheet === 'verkoop') data.totaal = '';
-    if (sheet === 'zoek') return openZoek(data.doel);
+    if (sheet === 'zoek') { S.scanModus = false; return openZoek(data.doel); }
     if (sheet === 'bewerk') { const i = S.items.get(d.id); data.r = { ...i, marktwaarde: C.inv(i.marktwaarde), inkoopprijs: C.inv(i.inkoopprijs) }; for (const k of Object.keys(data.r)) if (data.r[k] == null) data.r[k] = ''; }
     if (sheet === 'afboek' || sheet === 'tx') data.reden = '';
     if (sheet === 'tafrond') Object.assign(data, { reden: `Niet gevonden bij voorraadtelling ${datumNL(openTelling()?.datum)}`, zeker: false });
@@ -1235,12 +1264,21 @@ const A = {
     if (!r.naam.trim()) throw new Error('Vul een naam in');
     if (C.num(r.inkoopprijs) == null) throw new Error(sh.doel === 'trade' ? 'Vul de inruilwaarde in' : 'Vul de inkoopprijs in');
     if (sh.n == null) S[sh.doel].regels.push(r); else S[sh.doel].regels[sh.n] = r;
-    if (volgende) { openZoek(sh.doel); render(); } else sluit();
+    if (volgende) { render(); if (S.scanModus) A.scan({ doel: sh.doel }).catch(meldFout); else openZoek(sh.doel); } else sluit();
   },
   trend() { S.sheet.r.marktwaarde = C.inv(S.sheet.r.trend); renderSheet(); },
   cardmarket() { window.open(cmUrl(S.sheet.r.naam), '_blank', 'noopener'); },
   'zoek-set-weg'() { S.zoekSet = null; const sh = S.sheet; sh.set = null; sh.res = null; renderSheet(); $('#sheet-root input[type=search]')?.focus(); },
   'set-open'({ id }) { S.zoekSet = id; openZoek('inkoop'); },
+  async scan({ doel }) {
+    const { scanKaart } = await import('./scan.js');
+    S.sheet = null; renderSheet();
+    const r = await scanKaart(alleSets());
+    if (!r) { S.scanModus = false; return; }
+    if (r.handmatig) { S.scanModus = false; return openZoek(doel); }
+    S.scanModus = true;
+    await zoekScan(doel, r);
+  },
   async 'kies-kaart'({ n }) {
     const sh = S.sheet, c = sh.res[Number(n)];
     let d = {};

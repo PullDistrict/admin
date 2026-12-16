@@ -444,3 +444,109 @@ export function tellingStand(telling, items) {
   o.waardeOntbreekt = rond(o.waardeOntbreekt);
   return o;
 }
+
+// ---------- kaartscanner ----------
+// OCR-tekst van de onderrand van een kaart lezen: setcode en nummer, bijv. "G OBF EN 125/197".
+// sets = lijst uit sets.js. Geeft null als er geen nummer in staat.
+// OCR haalt letters en cijfers door elkaar, daarom twee vertaaltabellen.
+const NAAR_CIJFER = { O: '0', D: '0', Q: '0', U: '0', I: '1', L: '1', T: '1', J: '1', S: '5', B: '8', Z: '2', G: '6', A: '4' };
+const NAAR_LETTER = { 0: 'O', 1: 'I', 5: 'S', 8: 'B', 2: 'Z', 6: 'G' };
+const VOORVOEG = ['TG', 'GG', 'RC', 'SV', 'SWSH', 'SM', 'XY', 'BW'];
+const alsCijfers = s => s.split('').map(c => NAAR_CIJFER[c] || c).join('');
+const codeVorm = s => String(s).toUpperCase().replace(/[^A-Z0-9]/g, '').split('').map(c => NAAR_LETTER[c] || c).join('');
+
+// Nummer uit een OCR-stuk halen. kant 'voor' = voor de schuine streep (achteraan zoeken), 'na' = erna (vooraan).
+function scanNr(s, kant) {
+  for (const v of VOORVOEG) {
+    const i = kant === 'voor' ? s.lastIndexOf(v) : (s.startsWith(v) ? 0 : -1);
+    if (i < 0) continue;
+    const r = alsCijfers(s.slice(i + v.length, i + v.length + 3));
+    if (/^\d{1,3}$/.test(r) && (kant === 'na' || i + v.length + r.length === s.length)) return v + r;
+  }
+  for (let n = Math.min(3, s.length); n >= 1; n--) {
+    const r = alsCijfers(kant === 'voor' ? s.slice(-n) : s.slice(0, n));
+    if (/^\d+$/.test(r)) return r;
+  }
+  return null;
+}
+
+export function leesOnderrand(tekst, sets = []) {
+  const t = String(tekst || '').toUpperCase().replace(/[|\\]/g, '/');
+  const tokens = t.split(/[^A-Z0-9/]+/).filter(Boolean);
+  let nummer = '', totaal = null, totTekst = '', plek = -1;
+  // nummer/totaal, eventueel met spaties rond de schuine streep
+  for (const m of t.matchAll(/([A-Z0-9]{1,7})\s*\/\s*([A-Z0-9]{2,7})/g)) {
+    const a = scanNr(m[1], 'voor'), b = scanNr(m[2], 'na');
+    if (!a || !b) continue;
+    const bn = Number(b.replace(/^[A-Z]+/, '')), an = Number(a.replace(/^[A-Z]+/, ''));
+    if (!(bn >= 2 && bn <= 400 && an >= 1 && an <= 450)) continue;
+    nummer = a; totaal = bn; totTekst = b; plek = m.index;
+    break;
+  }
+  // setcode: een woord dat precies een bekende code is (OCR-verwisselingen meegerekend)
+  const codes = new Map();
+  for (const s of sets) {
+    if (!s.code) continue;
+    const k = codeVorm(s.code.split(':')[0]);
+    if (!codes.has(k)) codes.set(k, []);
+    codes.get(k).push(s);
+  }
+  let code = '', codeSets = [];
+  const woorden = t.split(/[^A-Z0-9]+/).filter(w => w.length >= 2 && w.length <= 5 && w !== 'EN');
+  for (const w of woorden) {
+    const hits = codes.get(codeVorm(w));
+    if (!hits) continue;
+    const pastTotaal = totaal && hits.some(s => s.aantal === totaal);
+    if (w.length <= 2 && !pastTotaal) continue; // korte codes alleen als het totaal ook klopt
+    if (!code || pastTotaal) { code = hits[0].code.split(':')[0]; codeSets = hits; }
+    if (pastTotaal) break;
+  }
+  // aan elkaar geplakt: "GOBFEN125/197" -> code direct voor EN
+  if (!code && plek >= 0) {
+    const voor = t.slice(Math.max(0, t.lastIndexOf('\n', plek) + 1), plek + 12).replace(/[^A-Z0-9]/g, '');
+    const i = voor.lastIndexOf('EN');
+    for (const n of [3, 2, 4]) {
+      if (i < n) continue;
+      const hits = codes.get(codeVorm(voor.slice(i - n, i)));
+      if (hits && (n > 2 || hits.some(s => s.aantal === totaal))) { code = hits[0].code.split(':')[0]; codeSets = hits; break; }
+    }
+  }
+  // promo zonder totaal: "SVP EN 085"
+  if (!nummer && code) {
+    const i = tokens.findIndex(w => codes.get(codeVorm(w))?.[0]?.code.split(':')[0] === code);
+    for (const w of tokens.slice(i + 1, i + 3)) {
+      if (w === 'EN') continue;
+      const n = scanNr(w, 'na');
+      if (n && /^\d{1,3}$/.test(n)) { nummer = n; break; }
+    }
+  }
+  if (!nummer) return null;
+  let kandidaten = codeSets;
+  let viaTotaal = totaal ? sets.filter(s => s.aantal === totaal) : [];
+  const vv = nummer.match(/^(TG|GG)/)?.[1];
+  if (vv && viaTotaal.some(s => s.code?.endsWith(':' + vv))) viaTotaal = viaTotaal.filter(s => s.code?.endsWith(':' + vv));
+  if (!kandidaten.length) kandidaten = viaTotaal;
+  const zeker = !!code && !!totaal && codeSets.some(s => s.aantal === totaal);
+  const label = [code, nummer + (totTekst ? '/' + totTekst : '')].filter(Boolean).join(' ');
+  return { code, nummer, totaal, sets: kandidaten.map(s => s.id), zeker, label, plek };
+}
+
+// Hoe goed lijkt een kaartnaam op de OCR-tekst van de bovenrand (0 tot 1).
+const bigrammen = s => { const o = []; for (let i = 0; i < s.length - 1; i++) o.push(s.slice(i, i + 2)); return o; };
+function dice(a, b) {
+  const x = bigrammen(a), y = bigrammen(b);
+  if (!x.length || !y.length) return 0;
+  const tel = new Map();
+  for (const g of y) tel.set(g, (tel.get(g) || 0) + 1);
+  let n = 0;
+  for (const g of x) if (tel.get(g) > 0) { n++; tel.set(g, tel.get(g) - 1); }
+  return (2 * n) / (x.length + y.length);
+}
+export function naamScore(naam, ocr) {
+  const a = norm(naam).replace(/[^a-z0-9]/g, ''), b = norm(ocr).replace(/[^a-z0-9]/g, '');
+  if (!a || !b) return 0;
+  if (a.length >= 3 && b.includes(a)) return 1;
+  let best = 0;
+  for (let i = 0; i <= Math.max(0, b.length - a.length); i++) best = Math.max(best, dice(a, b.slice(i, i + a.length + 2)));
+  return best;
+}
