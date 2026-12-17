@@ -5,7 +5,7 @@ import * as C from './calc.js';
 import { SETS } from './sets.js';
 import * as PDF from './pdf.js';
 
-const VERSIE = '1.11';
+const VERSIE = '1.12';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -64,6 +64,8 @@ const lidNaam = email => S.leden.find(l => l.email === email)?.naam || email || 
 const grens = () => Number(S.inst.inkoopverklaring_grens) || 500;
 const actieveBeurs = () => (S.beursKeuze?.dag === vandaag() && S.beurzen.get(S.beursKeuze.id)) || null;
 const kop = () => { const b = actieveBeurs(); return { datum: b?.datum || vandaag(), beurs_id: b?.id || null, betaalwijze: S.betaalwijze }; };
+// Kas en bunq vult Tom zelf in (instellingen.saldo_correctie met handmatig: true). Oude stand: berekend plus correctie.
+const handSaldo = () => { const c = S.inst.saldo_correctie || {}; return c.handmatig ? { kas: Number(c.kas) || 0, bunq: Number(c.bunq) || 0, datum: c.datum } : C.saldi(S.tx.values(), S.kosten.values(), c); };
 const txDatum = id => S.tx.get(id)?.datum;
 const cmUrl = naam => `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(naam || '')}`;
 // Sets: vaste lijst uit sets.js, aangevuld met sets die de API nieuwer kent.
@@ -782,7 +784,7 @@ function vMeer() {
   if (S.sub === 'inzicht') return vInzicht();
   if (S.sub?.startsWith('telling')) return vTelling();
   if (S.sub === 'sets') return vSets();
-  const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
+  const s = handSaldo();
   const voorraad = [...S.items.values()].filter(i => i.status === 'voorraad');
   const ik = S.leden.find(l => l.email === S.user.email?.toLowerCase());
   return `<h1>Meer</h1>
@@ -790,12 +792,12 @@ function vMeer() {
       ${stat('Kas', C.eur(s.kas))}${stat('bunq', C.eur(s.bunq))}
       ${stat('Voorraad', voorraad.length + ' items')}${stat('Inkoopwaarde', C.eur(voorraad.reduce((a, i) => a + Number(i.inkoopprijs), 0)))}
     </div>
-    <p class="hint">Kas en bunq zijn de saldi volgens deze app. Klopt het niet met de echte stand, zet het dan gelijk.</p>
+    <p class="hint">${s.datum ? `Kas en bunq zelf ingevuld op ${datumNL(s.datum)}. Inkoop, verkoop en kosten veranderen dit niet.` : 'Vul kas en bunq zelf in. Inkoop, verkoop en kosten veranderen dit niet.'}</p>
     ${S.kasEdit ? `<div class="kaart">
-      <div class="rij2">${veld('Kas echt geteld', 'kasEdit.kas', { dec: 1, ph: '0,00' })}${veld('bunq echt saldo', 'kasEdit.bunq', { dec: 1, ph: '0,00' })}</div>
-      <p class="hint">De app onthoudt het verschil als correctie (storting of opname buiten de app). Winst en btw veranderen niet.</p>
-      <button class="knop" data-a="boek-saldo">Gelijkzetten</button>
-    </div>` : `<button class="knop tweede" data-a="saldo-edit">Kas en bunq gelijkzetten</button>`}
+      <div class="rij2">${veld('Kas', 'kasEdit.kas', { dec: 1, ph: '0,00' })}${veld('bunq', 'kasEdit.bunq', { dec: 1, ph: '0,00' })}</div>
+      <p class="hint">Winst en btw veranderen niet.</p>
+      <button class="knop" data-a="boek-saldo">Opslaan</button>
+    </div>` : `<button class="knop tweede" data-a="saldo-edit">Kas en bunq invullen</button>`}
     <div class="menu">
       <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
@@ -1660,15 +1662,14 @@ const A = {
     render();
   },
   'saldo-edit'() {
-    const s = C.saldi(S.tx.values(), S.kosten.values(), S.inst.saldo_correctie || {});
+    const s = handSaldo();
     S.kasEdit = { kas: C.inv(s.kas), bunq: C.inv(s.bunq) };
     render();
   },
   async 'boek-saldo'() {
     const kas = C.num(S.kasEdit.kas), bunq = C.num(S.kasEdit.bunq);
     if (kas == null || bunq == null) throw new Error('Vul kas en bunq in');
-    const kaal = C.saldi(S.tx.values(), S.kosten.values());
-    await schrijf('instellingen', { waarde: { kas: C.rond(kas - kaal.kas), bunq: C.rond(bunq - kaal.bunq) } }, 'saldo_correctie', 'Kas en bunq gelijkgezet');
+    await schrijf('instellingen', { waarde: { handmatig: true, kas: C.rond(kas), bunq: C.rond(bunq), datum: vandaag() } }, 'saldo_correctie', 'Kas en bunq opgeslagen');
     S.kasEdit = null;
     render();
   },

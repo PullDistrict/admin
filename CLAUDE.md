@@ -19,6 +19,7 @@ Live op https://pulldistrict.github.io/admin
 - Sets: vaste lijst in sets.js (alle Engelse sets met code, aantal, releasedatum), gemaakt met `node tools/sets-update.mjs <checkout van tcgdex/cards-database> > sets.js`. Sets die nieuwer zijn dan sets.js komen uit de API (/sets) erbij. Bij een nieuwe set: sets.js opnieuw maken.
 - Kaart zoeken: herkent setcode (OBF), setnaam en nummer/totaal (125/197). Met een gekozen set (zoekscherm of Meer > Alle sets) worden de kaarten van die set geladen en lokaal gefilterd; de set blijft staan voor de volgende kaart.
 - Kaartscanner (versie 1.10): knop "Scan kaart met camera" bij Inkoop en Trade, scan.js. OCR met tesseract.js 7 (core 7, eng best_int), zelf gehost in lib/ocr (geen CDN, werkt ook met slechte wifi; eerste keer ca 7 MB laden). Leest de onderrand (setcode + nummer/totaal, C.leesOnderrand) en de naam bovenaan (C.naamScore). Pas door als twee keer hetzelfde is gelezen. Kandidaten = sets met die code, anders sets met dat totaal; één kaart over: direct naar invullen. Na "Opslaan en volgende" gaat de scanner weer open. Oude sets zonder setcode: kiezen uit kaarten met hetzelfde nummer en totaal.
+- Kas en bunq (versie 1.12): Tom vult ze zelf in (Meer > Kas en bunq invullen), opgeslagen in instellingen.saldo_correctie als {handmatig, kas, bunq, datum}. Boekingen veranderen dit niet.
 - Bij een release: VERSIE in app.js ophogen en CACHE in sw.js ophogen.
 
 ## Btw-regels
