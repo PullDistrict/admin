@@ -5,7 +5,7 @@ import * as C from './calc.js';
 import { SETS } from './sets.js';
 import * as PDF from './pdf.js';
 
-const VERSIE = '1.12';
+const VERSIE = '1.13';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -40,7 +40,7 @@ const S = {
   authKlaar: false, user: null, geladen: false, online: navigator.onLine, fout: null,
   leden: [], items: new Map(), tx: new Map(), kosten: new Map(), beurzen: new Map(), ritten: new Map(), tellingen: new Map(), docs: new Map(), inst: {},
   tab: 'voorraad', sub: null,
-  zoek: '', fSoort: '', fStatus: 'voorraad', toon: 100,
+  zoek: '', fSoort: '', fSet: '', fStatus: 'voorraad', toon: 100,
   mandje: [],
   inkoop: nieuweBon(), trade: nieuweBon(), kf: nieuweKost(), rf: nieuweRit(), bf: { naam: '', datum: '', plaats: '', begin_kas: '' },
   login: { email: '', wachtwoord: '', fout: '' },
@@ -370,6 +370,22 @@ function vLogin() {
 }
 
 // --- Voorraad ---
+// Handmatig ingevoerde kaarten hebben alleen een setnaam, geen setcode.
+const inSet = (i, id) => (i.set_code ? i.set_code === id : !!i.set_naam && i.set_naam === setInfo(id).naam);
+// Setfilter: eerst de sets die je hebt (met aantal), daarna alle uitgebrachte sets per serie.
+function vSetFilter() {
+  const sets = alleSets(), opNaam = new Map(sets.map(s => [s.naam, s.id])), n = new Map(), series = new Map();
+  for (const i of S.items.values()) {
+    if (i.status === 'vervallen' || (i.status === 'voorraad') !== (S.fStatus === 'voorraad')) continue;
+    const id = i.set_code || opNaam.get(i.set_naam);
+    if (id) n.set(id, (n.get(id) || 0) + 1);
+  }
+  const optie = (s, tel) => `<option value="${esc(s.id)}" ${S.fSet === s.id ? 'selected' : ''}>${esc(setLabel(s))}${tel ? ` · ${tel}` : ''}</option>`;
+  for (const s of sets) if (!n.has(s.id)) series.set(s.serie || 'Overig', [...(series.get(s.serie || 'Overig') || []), s]);
+  return `<select class="setfilter" data-m="fSet" data-her="lijst" aria-label="Filter op set"><option value="">Alle sets</option>
+    ${n.size ? `<optgroup label="${S.fStatus === 'voorraad' ? 'In je voorraad' : 'Verkocht'}">${sets.filter(s => n.has(s.id)).map(s => optie(s, n.get(s.id))).join('')}</optgroup>` : ''}
+    ${[...series].map(([serie, l]) => `<optgroup label="${esc(serie)}">${l.map(s => optie(s)).join('')}</optgroup>`).join('')}</select>`;
+}
 function gefilterd() {
   const woorden = S.zoek.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const uit = [];
@@ -377,8 +393,9 @@ function gefilterd() {
     if (i.status === 'vervallen') continue;
     if (S.fStatus === 'voorraad' ? i.status !== 'voorraad' : i.status === 'voorraad') continue;
     if (S.fSoort && i.soort !== S.fSoort) continue;
+    if (S.fSet && !inSet(i, S.fSet)) continue;
     if (woorden.length) {
-      const t = `${i.naam} ${i.set_naam || ''} ${i.nummer || ''} ${i.locatie || ''} ${i.grading || ''} ${i.variant || ''} #${i.volgnr}`.toLowerCase();
+      const t = `${i.naam} ${i.set_naam || ''} ${SETMAP.get(i.set_code)?.code || ''} ${i.nummer || ''} ${i.locatie || ''} ${i.grading || ''} ${i.variant || ''} ${i.notitie || ''} #${i.volgnr}`.toLowerCase();
       if (!woorden.every(w => t.includes(w))) continue;
     }
     uit.push(i);
@@ -393,7 +410,7 @@ function rij(i) {
 }
 function vLijst() {
   const l = gefilterd();
-  if (!l.length) return `<p class="leeg">${S.items.size ? 'Niets gevonden.' : 'Nog geen voorraad. Begin bij Inkoop.'}</p>`;
+  if (!l.length) return `<p class="leeg">${S.items.size ? (S.fSet && !S.zoek.trim() ? 'Geen kaarten van deze set.' : 'Niets gevonden.') : 'Nog geen voorraad. Begin bij Inkoop.'}</p>`;
   const som = (k) => l.reduce((a, i) => a + (Number(i[k]) || 0), 0);
   const kop = S.fStatus === 'voorraad'
     ? `${l.length} items · inkoop ${C.eur(som('inkoopprijs'))} · markt ${C.eur(som('marktwaarde'))}`
@@ -402,7 +419,8 @@ function vLijst() {
 }
 function vVoorraad() {
   return `
-    <div class="zoekbalk"><input type="search" data-m="zoek" data-her="lijst" value="${esc(S.zoek)}" placeholder="Zoek op naam, set of nummer" autocomplete="off"></div>
+    <div class="zoekbalk"><input type="search" data-m="zoek" data-her="lijst" value="${esc(S.zoek)}" placeholder="Zoek op naam, set, nummer of notitie" autocomplete="off"></div>
+    ${vSetFilter()}
     <div class="chips">
       ${[['', 'Alles'], ...SOORTEN].map(([v, t]) => `<button data-a="zet" data-pad="fSoort" data-v="${v}" class="chip ${S.fSoort === v ? 'aan' : ''}">${t}</button>`).join('')}
       <button data-a="zet" data-pad="fStatus" data-v="${S.fStatus === 'voorraad' ? 'weg' : 'voorraad'}" class="chip ${S.fStatus === 'weg' ? 'aan' : ''}">Verkocht</button>

@@ -39,6 +39,7 @@ main { padding: 12px 14px calc(150px + var(--onder)); max-width: 720px; margin: 
 .knop.gevaar { background: none; color: var(--rood); border: 1px solid var(--rood); }
 .knop.klein { width: auto; min-height: 40px; padding: 8px 12px; font-size: 13.5px; margin: 0; }
 .knoppen { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.setfilter { margin-top: 10px; }
 .chips { display: flex; gap: 8px; overflow-x: auto; padding: 10px 0 12px; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: none; padding: 9px 13px; border-radius: 99px; border: 1px solid var(--lijn); background: var(--kaart); font: 700 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--dim); max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
