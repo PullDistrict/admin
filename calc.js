@@ -166,7 +166,8 @@ export function parseZoek(q, sets = []) {
       const t = orig[i], T = t.toUpperCase();
       const hits = sets.filter(s => s.code && s.code.toUpperCase() === T);
       if (!hits.length) continue;
-      const hoofd = t === T && /[A-Z]/.test(t) && t.length >= 2;
+      // zeker: in hoofdletters getypt, of precies zoals de code gedrukt staat (Japans: SV2a)
+      const hoofd = (t === T || hits.some(s => s.code === t)) && /[A-Z]/.test(t) && t.length >= 2;
       if (!hoofd && t.length < 3) continue;
       const anderen = woorden.filter(w => w !== norm(t));
       gevonden = hits;
@@ -175,7 +176,8 @@ export function parseZoek(q, sets = []) {
       break;
     }
   }
-  if (!gevonden.length && totaal) gevonden = sets.filter(s => s.aantal === totaal);
+  // via het totaal alleen Engelse sets: Japanse en Chinese kies je met de code of de setkiezer
+  if (!gevonden.length && totaal) gevonden = sets.filter(s => s.aantal === totaal && (!s.taal || s.taal === 'EN'));
   const over = rest.trim().split(/\s+/).filter(Boolean);
   const naam = delen.filter(t => { const i = over.indexOf(norm(t)); if (i < 0) return false; over.splice(i, 1); return true; }).join(' ');
   return { naam, nummer, totaal, sets: gevonden.map(s => s.id), zeker };
@@ -184,7 +186,33 @@ export function parseZoek(q, sets = []) {
 // Kaarten uit een setlijst filteren op naam (alle woorden) en nummer.
 export function filterKaarten(kaarten, naam, nummer) {
   const w = norm(naam).split(/\s+/).filter(Boolean), n = nummer ? kaalNr(nummer) : null;
-  return kaarten.filter(c => (!n || kaalNr(c.localId) === n) && w.every(x => norm(c.name).includes(x)));
+  return kaarten.filter(c => {
+    if (n && kaalNr(c.localId) !== n) return false;
+    const t = norm(c.name + ' ' + (c.zoeknaam || ''));
+    return w.every(x => t.includes(x));
+  });
+}
+
+// Japanse of Chinese kaartnaam naar het Engels, met een tabel Pokémon-naam -> Engelse naam (namen.js).
+// "リザードンex" -> { en: "Charizard ex", zoek: "Charizard ex" }. Lukt het niet helemaal (bijv. een
+// trainerkaart of "リーリエのピッピex"), dan is en leeg en zoek een half vertaalde naam om op te zoeken.
+const VOORVOEG_NAAM = [
+  ['ロケット団の', "Team Rocket's "], ['ロケット団', 'Team Rocket '], ['メガ', 'Mega '], ['ヒスイ', 'Hisuian '], ['ガラル', 'Galarian '],
+  ['アローラ', 'Alolan '], ['パルデア', 'Paldean '], ['かがやく', 'Radiant '], ['ダーク', 'Dark '], ['ひかる', 'Shining '],
+  ['火箭隊的', "Team Rocket's "], ['超級', 'Mega '], ['洗翠', 'Hisuian '], ['伽勒爾', 'Galarian '], ['阿羅拉', 'Alolan '],
+  ['帕底亞', 'Paldean '], ['光輝', 'Radiant '],
+];
+const CJK = /[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+export function engelseNaam(naam, tabel = {}) {
+  const orig = String(naam || '');
+  if (!CJK.test(orig)) return { en: '', zoek: '' };
+  let beste = '';
+  for (const k in tabel) if (k.length > beste.length && orig.includes(k)) beste = k;
+  if (!beste) return { en: '', zoek: '' };
+  let uit = orig.replace(beste, ' ' + tabel[beste] + ' ');
+  for (const [a, b] of VOORVOEG_NAAM) uit = uit.split(a).join(b);
+  uit = uit.replace(/[\s\u3000・]+/g, ' ').trim().replace(/([A-Za-z])(ex|EX|GX|VMAX|VSTAR)$/, '$1 $2');
+  return { en: CJK.test(uit) ? '' : uit, zoek: uit };
 }
 
 // Setnummer uit een kaart-id: "sv03.5-001" -> "sv03.5"

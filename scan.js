@@ -100,6 +100,7 @@ function maakScherm() {
 }
 
 export async function scanKaart(sets) {
+  const enSets = sets.filter(s => !s.taal || s.taal === 'EN'), azieSets = sets.filter(s => s.taal && s.taal !== 'EN');
   const el = maakScherm();
   const video = el.querySelector('video'), kader = el.querySelector('.scan-kader'), status = el.querySelector('.scan-status');
   const zeg = t => { status.textContent = t; };
@@ -143,7 +144,9 @@ export async function scanKaart(sets) {
       await w.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/' });
       const { data } = await w.recognize(c);
       if (!actief) break;
-      const r = C.leesOnderrand(data.text, sets);
+      // Eerst Engelse sets (zoals altijd). Alleen als daar geen setcode in staat: Japanse/Chinese codes (SV2a).
+      let r = C.leesOnderrand(data.text, enSets);
+      if (!r?.code && azieSets.length) { const a = C.leesOnderrand(data.text, azieSets); if (a?.code) r = a; }
       if (r) {
         const n = (gezien.get(r.label) || 0) + 1;
         gezien.set(r.label, n);

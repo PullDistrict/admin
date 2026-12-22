@@ -5,7 +5,7 @@ import * as C from './calc.js';
 import { SETS } from './sets.js';
 import * as PDF from './pdf.js';
 
-const VERSIE = '1.13';
+const VERSIE = '1.14';
 const API = 'https://api.tcgdex.net/v2/en';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -23,7 +23,7 @@ const BETAAL = [['kas', 'Kas'], ['bunq', 'bunq']];
 const SOORTEN = [['single', 'Single'], ['sealed', 'Sealed'], ['graded', 'Graded'], ['overig', 'Overig']];
 const SOORT_KORT = { single: 'S', sealed: 'SEAL', graded: 'SLAB', overig: '?' };
 const CONDITIES = [['', 'n.v.t.'], 'MT', 'NM', 'EX', 'GD', 'LP', 'PL', 'PO'];
-const TALEN = ['EN', 'JP', 'NL', 'DE', 'FR', 'IT', 'ES', 'KR', 'CN'];
+const TALEN = [['EN', 'EN'], ['JP', 'JP'], ['NL', 'NL'], ['DE', 'DE'], ['FR', 'FR'], ['IT', 'IT'], ['ES', 'ES'], ['KR', 'KR'], ['CN', 'CN (vereenv.)'], ['TW', 'TW (trad.)']];
 const STATUS = { voorraad: 'op voorraad', verkocht: 'verkocht', geruild: 'geruild', afgeboekt: 'afgeboekt', vervallen: 'vervallen' };
 const TXNAAM = { inkoop: 'Inkoop', verkoop: 'Verkoop', trade: 'Trade', afboeking: 'Afboeking' };
 const CATS = ['Beurstafels', 'Bank (bunq)', 'Sleeves en verpakking', 'Drukwerk en print', 'Abonnementen en software', 'Reizen en parkeren', 'Inrichting stand', 'Grading', 'Overig'];
@@ -47,7 +47,7 @@ const S = {
   betaalwijze: ls.get('pd_betaalwijze', 'kas'),
   beursKeuze: ls.get('pd_beurs', null),
   bon: null, bonUrls: new Map(),
-  sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null), zoekSet: null, setFilter: '',
+  sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null), zoekSet: null, setFilter: '', setTaal: '',
 };
 const MAPS = { items: S.items, transacties: S.tx, kosten: S.kosten, beurzen: S.beurzen, ritten: S.ritten, tellingen: S.tellingen, documenten: S.docs };
 
@@ -70,8 +70,12 @@ const txDatum = id => S.tx.get(id)?.datum;
 const cmUrl = naam => `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(naam || '')}`;
 // Sets: vaste lijst uit sets.js, aangevuld met sets die de API nieuwer kent.
 const SETMAP = new Map(SETS.map(s => [s.id, s]));
-const setInfo = id => SETMAP.get(id) || { id, naam: S.sets?.map?.[id] || id, code: '', aantal: null, datum: '' };
-const setLabel = s => (s.code ? `${s.naam} (${s.code})` : s.naam);
+const setInfo = id => SETMAP.get(id) || { id, naam: S.sets?.map?.[id] || id, code: '', aantal: null, datum: '', taal: 'EN', lang: 'en', api: id };
+const setLabel = s => (s.code ? `${s.naam} (${s.code}${s.taal && s.taal !== 'EN' ? ' · ' + s.taal : ''})` : s.naam);
+const apiVoor = lang => `https://api.tcgdex.net/v2/${lang || 'en'}`;
+// Japanse/Chinese Pokémon-namen naar het Engels, pas geladen als je zo'n set opent.
+let NAMEN = null;
+const laadNamen = async () => (NAMEN ??= (await import('./namen.js')).NAMEN);
 const alleSets = () => [...SETS, ...Object.entries(S.sets?.map || {}).filter(([id]) => !SETMAP.has(id)).map(([id, naam]) => ({ id, naam, code: '', aantal: null, datum: '9999', serie: 'Nieuw' }))];
 const setDatums = () => Object.fromEntries(alleSets().map(s => [s.id, s.datum]));
 const setNaam = kaartId => setInfo(C.setIdVan(kaartId)).naam;
@@ -209,8 +213,15 @@ async function laadSets() {
 }
 async function setKaarten(id) {
   if (!SETKAARTEN.has(id)) {
-    const d = await haal(`${API}/sets/${encodeURIComponent(id)}`);
-    SETKAARTEN.set(id, d.cards || []);
+    const st = setInfo(id), lang = st.lang || 'en';
+    const d = await haal(`${apiVoor(lang)}/sets/${encodeURIComponent(st.api || id)}`);
+    let kaarten = d.cards || [];
+    // Japans/Chinees: id met taal ervoor (zelfde code bestaat in meerdere talen) en een Engelse naam erbij.
+    if (lang !== 'en') {
+      const tabel = (await laadNamen().catch(() => ({})))[lang] || {};
+      kaarten = kaarten.map(c => { const e = C.engelseNaam(c.name, tabel); return { ...c, api: c.id, lang, id: `${lang}/${c.id}`, naam_en: e.en, zoeknaam: e.zoek }; });
+    }
+    SETKAARTEN.set(id, kaarten);
   }
   return SETKAARTEN.get(id);
 }
@@ -371,10 +382,10 @@ function vLogin() {
 
 // --- Voorraad ---
 // Handmatig ingevoerde kaarten hebben alleen een setnaam, geen setcode.
-const inSet = (i, id) => (i.set_code ? i.set_code === id : !!i.set_naam && i.set_naam === setInfo(id).naam);
+const inSet = (i, id) => { if (i.set_code) return i.set_code === id; const st = setInfo(id); return !!i.set_naam && i.set_naam === st.naam && (i.taal || 'EN') === (st.taal || 'EN'); };
 // Setfilter: eerst de sets die je hebt (met aantal), daarna alle uitgebrachte sets per serie.
 function vSetFilter() {
-  const sets = alleSets(), opNaam = new Map(sets.map(s => [s.naam, s.id])), n = new Map(), series = new Map();
+  const sets = alleSets(), opNaam = new Map(sets.slice().reverse().map(s => [s.naam, s.id])), n = new Map(), series = new Map();
   for (const i of S.items.values()) {
     if (i.status === 'vervallen' || (i.status === 'voorraad') !== (S.fStatus === 'voorraad')) continue;
     const id = i.set_code || opNaam.get(i.set_naam);
@@ -916,7 +927,7 @@ function vSetLijst() {
   const w = C.norm(S.setFilter);
   const telling = {};
   for (const i of S.items.values()) if (i.status === 'voorraad' && i.set_naam) telling[i.set_naam] = (telling[i.set_naam] || 0) + 1;
-  const lijst = alleSets().filter(st => !w || [st.naam, st.code, st.serie, st.id].some(x => C.norm(x).includes(w)));
+  const lijst = alleSets().filter(st => (!S.setTaal || (st.taal || 'EN') === S.setTaal) && (!w || [st.naam, st.code, st.serie, st.id].some(x => C.norm(x).includes(w))));
   let serie = null;
   return lijst.map(st => {
     const kop = st.serie !== serie ? `<h3 class="sectie">${esc(st.serie || '')}</h3>` : '';
@@ -927,7 +938,9 @@ function vSetLijst() {
 function vSets() {
   return `${terug('Alle sets')}
     <div class="zoekbalk"><input type="search" data-m="setFilter" data-her="setlijst" value="${esc(S.setFilter)}" placeholder="Zoek op setnaam, code of serie" autocomplete="off"></div>
+    ${seg('setTaal', [['', 'Alle'], ['EN', 'EN'], ['JP', 'JP'], ['TW', 'TW'], ['CN', 'CN']])}
     <p class="hint">Tik op een set om de kaarten te zien en ze bij de inkoop te zetten. De gekozen set blijft staan voor de volgende kaart.</p>
+    ${S.setTaal && S.setTaal !== 'EN' ? '<p class="hint">Japans en Chinees: zoek in de set op nummer of Engelse Pokémon-naam. Niet elke set heeft kaarten of plaatjes in de bron; dan voeg je de kaart handmatig toe.</p>' : ''}
     <div id="setlijst">${vSetLijst()}</div>`;
 }
 
@@ -1257,8 +1270,9 @@ function vZoekRes(sh) {
   if (sh.laden) return `<p class="leeg">${sh.scan ? `Kaarten zoeken voor ${esc(sh.scan.label)}` : 'Zoeken'}</p>`;
   if (sh.fout) return `<p class="leeg">${esc(sh.fout)}</p>`;
   if (!sh.res) return sh.set ? '' : '<p class="hint">Typ een naam, een nummer of allebei, eventueel met setcode of setnaam. Voorbeelden: charizard 125, charizard OBF 125, pikachu 58/102. Of kies hierboven een set.</p>';
+  if (sh.set && !SETKAARTEN.get(sh.set)?.length) return '<p class="leeg">Van deze set heeft de kaartenbron nog geen kaarten. Tik op Handmatig toevoegen: set en taal staan dan al goed, je vult naam en nummer in.</p>';
   if (!sh.res.length) return `<p class="leeg">${sh.set ? 'Niet gevonden in deze set.' : 'Geen kaarten gevonden.'}</p>`;
-  return `${sh.set ? `<p class="som">${sh.res.length} kaarten</p>` : ''}${sh.scan && sh.res.length > 1 ? '<p class="hint">Meerdere kaarten passen. Tik de goede aan.</p>' : ''}<div class="grid">${sh.res.map((c, n) => { const st = setInfo(C.setIdVan(c.id)); return `<button data-a="kies-kaart" data-n="${n}" class="${sh.scan && n === 0 && sh.res.length > 1 && c.score >= 0.6 ? 'beste' : ''}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.name)}</b><small>${esc(st.code || st.naam)} #${esc(c.localId)}${st.aantal ? '/' + st.aantal : ''}</small>${st.code ? `<small>${esc(st.naam)}</small>` : ''}</button>`; }).join('')}</div>`;
+  return `${sh.set ? `<p class="som">${sh.res.length} kaarten</p>` : ''}${sh.scan && sh.res.length > 1 ? '<p class="hint">Meerdere kaarten passen. Tik de goede aan.</p>' : ''}<div class="grid">${sh.res.map((c, n) => { const st = setInfo(C.setIdVan(c.id)); return `<button data-a="kies-kaart" data-n="${n}" class="${sh.scan && n === 0 && sh.res.length > 1 && c.score >= 0.6 ? 'beste' : ''}">${c.image ? `<img loading="lazy" src="${esc(c.image)}/low.webp" alt="">` : '<span class="noimg">?</span>'}<b>${esc(c.naam_en || c.name)}</b><small>${esc(st.code || st.naam)} #${esc(c.localId)}${st.aantal ? '/' + st.aantal : ''}${st.taal && st.taal !== 'EN' ? ' · ' + st.taal : ''}</small>${c.naam_en ? `<small>${esc(c.name)}</small>` : ''}${st.code ? `<small>${esc(st.naam)}</small>` : ''}</button>`; }).join('')}</div>`;
 }
 function setKiezer(sh) {
   if (sh.set) return `<div class="setkeuze"><button class="chip aan" data-a="zoek-set-weg">Set: ${esc(setLabel(setInfo(sh.set)))} ×</button></div>`;
@@ -1475,6 +1489,9 @@ const A = {
   // bonregels (inkoop en trade)
   regel({ doel, n }) {
     const r = n == null ? legeRegel() : { ...S[doel].regels[n] };
+    // Handmatig vanuit een gekozen set: set, code en taal alvast invullen.
+    const set = n == null && S.sheet?.type === 'zoek' && S.sheet.set ? setInfo(S.sheet.set) : null;
+    if (set) Object.assign(r, { set_naam: set.naam, set_code: set.id, taal: set.taal || 'EN', nummer: S.sheet.q && /^\w+$/.test(S.sheet.q.trim()) ? S.sheet.q.trim() + (set.aantal ? '/' + set.aantal : '') : '' });
     open('regel', { doel, n: n == null ? null : Number(n), r });
   },
   'regel-del'({ doel, n }) { S[doel].regels.splice(Number(n), 1); render(); },
@@ -1501,11 +1518,11 @@ const A = {
   async 'kies-kaart'({ n }) {
     const sh = S.sheet, c = sh.res[Number(n)];
     let d = {};
-    try { d = await haal(`${API}/cards/${encodeURIComponent(c.id)}`); } catch (e) { console.warn(e); }
-    const st = setInfo(d.set?.id || C.setIdVan(c.id)), off = st.aantal || d.set?.cardCount?.official;
+    try { d = await haal(`${apiVoor(c.lang)}/cards/${encodeURIComponent(c.api || c.id)}`); } catch (e) { console.warn(e); }
+    const st = setInfo(c.lang ? C.setIdVan(c.id) : d.set?.id || C.setIdVan(c.id)), off = st.aantal || d.set?.cardCount?.official;
     open('regel', {
       doel: sh.doel, n: null,
-      r: { ...legeRegel(), naam: c.name, set_naam: SETMAP.has(st.id) ? st.naam : d.set?.name || st.naam, set_code: d.set?.id || '', nummer: String(c.localId) + (off ? '/' + off : ''), api_bron: 'tcgdex', api_id: c.id, afbeelding_url: c.image ? c.image + '/low.webp' : '', trend: d.pricing?.cardmarket?.trend ?? null },
+      r: { ...legeRegel(), naam: c.naam_en || c.name, taal: st.taal || 'EN', set_naam: SETMAP.has(st.id) ? st.naam : d.set?.name || st.naam, set_code: c.lang ? st.id : d.set?.id || '', nummer: String(c.localId) + (off ? '/' + off : ''), api_bron: 'tcgdex', api_id: c.id, afbeelding_url: c.image ? c.image + '/low.webp' : '', trend: d.pricing?.cardmarket?.trend ?? null },
     });
   },
   'verdeel-bon'({ doel }) {
