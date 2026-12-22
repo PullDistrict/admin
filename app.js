@@ -5,8 +5,9 @@ import * as C from './calc.js';
 import { SETS } from './sets.js';
 import * as PDF from './pdf.js';
 
-const VERSIE = '1.14';
+const VERSIE = '1.15';
 const API = 'https://api.tcgdex.net/v2/en';
+const AGENDA = 'https://pulldistrict.nl/beurzen.json';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 // ---------- hulpjes ----------
@@ -46,6 +47,7 @@ const S = {
   login: { email: '', wachtwoord: '', fout: '' },
   betaalwijze: ls.get('pd_betaalwijze', 'kas'),
   beursKeuze: ls.get('pd_beurs', null),
+  agenda: { op: 0, verplaatst: [], weg: [] },
   bon: null, bonUrls: new Map(),
   sheet: null, bezig: false, dirty: false, laatsteLaad: 0, sets: ls.get('pd_sets', null), zoekSet: null, setFilter: '', setTaal: '',
 };
@@ -81,9 +83,12 @@ const setDatums = () => Object.fromEntries(alleSets().map(s => [s.id, s.datum]))
 const setNaam = kaartId => setInfo(C.setIdVan(kaartId)).naam;
 const SETKAARTEN = new Map();
 
+const verborgenBeurzen = () => S.inst.beurzen_verborgen || [];
+const zichtbareBeurzen = () => [...S.beurzen.values()].filter(b => !verborgenBeurzen().includes(b.id));
+
 function kiesBeursAuto() {
   if (actieveBeurs()) return;
-  const nu = [...S.beurzen.values()].find(b => b.datum === vandaag());
+  const nu = zichtbareBeurzen().find(b => b.datum === vandaag());
   S.beursKeuze = nu ? { id: nu.id, dag: vandaag() } : null;
   ls.set('pd_beurs', S.beursKeuze);
 }
@@ -146,7 +151,37 @@ function luister() {
 }
 
 async function herlaad() {
-  try { await laadAlles(); planRender(); } catch (e) { console.error(e); }
+  try { await laadAlles(); planRender(); syncBeurzen(); } catch (e) { console.error(e); }
+}
+
+const zetInst = (sleutel, waarde) => sb.from('instellingen').upsert({ sleutel, waarde }, { onConflict: 'sleutel' }).then(({ error }) => {
+  if (error) throw new Error(error.message);
+  S.inst[sleutel] = waarde;
+});
+
+// Agenda van pulldistrict.nl op de achtergrond ophalen, hooguit eens per 10 minuten. Lukt het niet, dan werkt de app gewoon door.
+// Nieuwe beurzen komen erin; verplaatst of verdwenen wordt alleen gemeld, dat beslist Tom zelf.
+async function syncBeurzen() {
+  if (!S.leden.length || Date.now() - S.agenda.op < 600000) return;
+  S.agenda.op = Date.now();
+  try {
+    const site = (await haal(`${AGENDA}?v=${Date.now()}`)).beurzen;
+    if (!Array.isArray(site) || !site.length) return;
+    const v = C.vergelijkAgenda(site, [...S.beurzen.values()], vandaag(), verborgenBeurzen());
+    S.agenda.verplaatst = v.verplaatst; S.agenda.weg = v.weg;
+    if (v.terug.length) await zetInst('beurzen_verborgen', verborgenBeurzen().filter(id => !v.terug.includes(id)));
+    if (v.nieuw.length) {
+      const rijen = new Map();
+      for (const b of v.nieuw) { const id = await C.beursId(b); rijen.set(id, { id, naam: b.naam, datum: b.datum, plaats: b.plaats || null }); }
+      const { data, error } = await sb.from('beurzen').upsert([...rijen.values()], { onConflict: 'id', ignoreDuplicates: true }).select();
+      if (error) throw new Error(error.message);
+      data.forEach(b => S.beurzen.set(b.id, b));
+      if (data.length) toast(data.length === 1 ? `Nieuwe beurs van de site: ${data[0].naam}` : `${data.length} beurzen van de site toegevoegd`);
+    }
+    if (v.verplaatst.length || v.weg.length) toast('Agenda op de site is gewijzigd, kijk bij Beurzen', true);
+    kiesBeursAuto();
+    planRender();
+  } catch (e) { console.error(e); S.agenda.op = 0; }
 }
 
 // Na een boeking: alleen de geraakte rijen ophalen.
@@ -828,7 +863,7 @@ function vMeer() {
       <button class="knop" data-a="boek-saldo">Opslaan</button>
     </div>` : `<button class="knop tweede" data-a="saldo-edit">Kas en bunq invullen</button>`}
     <div class="menu">
-      <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht<i>›</i></button>
+      <button data-a="tab" data-tab="meer" data-sub="beurzen">Beurzen en beursoverzicht${agendaMeldingen().length ? ' (let op)' : ''}<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="transacties">Transacties<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="btw">Btw-kwartaal<i>›</i></button>
       <button data-a="tab" data-tab="meer" data-sub="jaar">Jaaroverzicht<i>›</i></button>
@@ -867,13 +902,25 @@ async function exporteer() {
   return true;
 }
 
+const agendaMeldingen = () => [...S.agenda.verplaatst, ...S.agenda.weg.map(id => ({ id }))]
+  .map(m => ({ ...m, b: S.beurzen.get(m.id) })).filter(m => m.b && m.b.datum !== m.datum && !verborgenBeurzen().includes(m.id));
+
 function vBeurzen() {
   const f = S.bf;
   if (!f.datum) f.datum = vandaag();
-  const lijst = [...S.beurzen.values()].sort((a, b) => (a.datum < b.datum ? 1 : -1));
-  const act = actieveBeurs();
+  const act = actieveBeurs(), nu = vandaag();
+  const lijst = zichtbareBeurzen().sort((a, b) => (a.datum < b.datum ? -1 : 1));
+  const komend = lijst.filter(b => b.datum >= nu), geweest = lijst.filter(b => b.datum < nu).reverse();
+  const rij = b => `<button class="rij" data-a="tab" data-tab="meer" data-sub="beurs:${b.id}"><span class="rij-m"><b>${esc(b.naam)}</b><small>${datumNL(b.datum)}${b.plaats ? ' · ' + esc(b.plaats) : ''}</small></span><span class="rij-r">${act?.id === b.id ? '<b class="koper">actief</b>' : ''}</span></button>`;
   return `${terug('Beurzen')}
-    ${lijst.map(b => `<button class="rij" data-a="tab" data-tab="meer" data-sub="beurs:${b.id}"><span class="rij-m"><b>${esc(b.naam)}</b><small>${datumNL(b.datum)}${b.plaats ? ' · ' + esc(b.plaats) : ''}</small></span><span class="rij-r">${act?.id === b.id ? '<b class="koper">actief</b>' : ''}</span></button>`).join('') || '<p class="leeg">Nog geen beurzen.</p>'}
+    <p class="hint">Beurzen van pulldistrict.nl komen er vanzelf in. Op de dag zelf staat de beurs automatisch actief.</p>
+    ${agendaMeldingen().map(({ b, datum }) => `<div class="kaart">
+      <p class="waarschuwing">${esc(b.naam)} (${datumNL(b.datum)}) ${datum ? `staat op de site nu op ${datumNL(datum)}` : 'staat niet meer op de site'}</p>
+      ${datum ? `<button class="knop" data-a="beurs-datum" data-id="${b.id}">Nieuwe datum overnemen</button>` : `<button class="knop tweede" data-a="beurs-verberg" data-id="${b.id}">Verbergen in de app</button>`}
+    </div>`).join('')}
+    ${lijst.length ? '' : '<p class="leeg">Nog geen beurzen.</p>'}
+    ${komend.length ? `<h3>Komend (${komend.length})</h3>${komend.map(rij).join('')}` : ''}
+    ${geweest.length ? `<h3>Geweest (${geweest.length})</h3>${geweest.map(rij).join('')}` : ''}
     <h3>Nieuwe beursdag</h3>
     <div class="kaart">
       ${veld('Naam', 'bf.naam', { ph: 'bijv. CardView XL' })}
@@ -1124,7 +1171,7 @@ function vInzicht() {
   if (!S.inzGrens) S.inzGrens = '90';
   const jaren = new Set([vandaag().slice(0, 4)]);
   for (const t of S.tx.values()) if (t.datum) jaren.add(String(t.datum).slice(0, 4));
-  const txs = [...S.tx.values()], items = [...S.items.values()], kosten = [...S.kosten.values()], beurzen = [...S.beurzen.values()];
+  const txs = [...S.tx.values()], items = [...S.items.values()], kosten = [...S.kosten.values()], beurzen = zichtbareBeurzen();
   const o = C.inzicht(S.inzPer, txs, items, beurzen, korVanaf(), vandaag(), Number(S.inzGrens));
   const soortNaam = k => SOORTEN.find(s => s[0] === k)?.[1] || k;
   // beurzen: marge min de kosten van die dag (tafel, parkeren), gesorteerd op wat er overblijft
@@ -1684,6 +1731,17 @@ const A = {
     kiesBeursAuto();
     A.tab({ tab: 'meer', sub: 'beurs:' + b.id });
   },
+  async 'beurs-datum'({ id }) {
+    const m = S.agenda.verplaatst.find(x => x.id === id);
+    if (!m) return;
+    await schrijf('beurzen', { datum: m.datum }, id, 'Datum aangepast');
+    render();
+  },
+  async 'beurs-verberg'({ id }) {
+    await metSlot(() => zetInst('beurzen_verborgen', [...new Set([...verborgenBeurzen(), id])]));
+    toast('Beurs verborgen');
+    render();
+  },
   'beurs-actief'({ id }) {
     S.beursKeuze = actieveBeurs()?.id === id ? null : { id, dag: vandaag() };
     ls.set('pd_beurs', S.beursKeuze);
@@ -1813,6 +1871,7 @@ async function start() {
     }
     luister();
     render();
+    syncBeurzen();
   } catch (e) {
     console.error(e);
     S.fout = 'Laden is niet gelukt: ' + (e.message || e);

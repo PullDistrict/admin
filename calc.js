@@ -436,11 +436,11 @@ export function inzicht(periode, txs, items, beurzen, korVanaf, peil, grens = 90
     ligtijd: g.dagenN ? Math.round(g.dagen / g.dagenN) : null,
   });
   const lijst = o => Object.entries(o).map(([k, g]) => af(k, g)).sort((a, b) => b.marge - a.marge);
-  // Beurzen: ook dagen zonder verkoop tellen mee als ze in de periode vallen, plus beurskosten.
+  // Beurzen: ook dagen zonder verkoop tellen mee als ze in de periode vallen en geweest zijn, plus beurskosten.
   const bz = new Map();
   for (const b of beurzen) bz.set(b.id, b);
   const beursLijst = lijst(perBeurs).map(x => ({ ...x, beurs: bz.get(x.sleutel) || null }));
-  for (const b of beurzen) if (inPer(b.datum) && !perBeurs[b.id]) beursLijst.push({ ...af(b.id, leeg()), beurs: b });
+  for (const b of beurzen) if (inPer(b.datum) && b.datum <= peil && !perBeurs[b.id]) beursLijst.push({ ...af(b.id, leeg()), beurs: b });
   ligDagen.sort((a, b) => a - b);
   return {
     totaal: af('totaal', totaal),
@@ -577,4 +577,39 @@ export function naamScore(naam, ocr) {
   let best = 0;
   for (let i = 0; i <= Math.max(0, b.length - a.length); i++) best = Math.max(best, dice(a, b.slice(i, i + a.length + 2)));
   return best;
+}
+
+// ---------- agenda van pulldistrict.nl ----------
+const plat = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const echteDatum = d => /^\d{4}-\d{2}-\d{2}$/.test(d) && new Date(d + 'T00:00:00Z').toJSON()?.slice(0, 10) === d;
+
+// Beurzen van de site hebben een vast id (uuid versie 8) uit datum en plaats. Twee telefoons tegelijk maken zo nooit dubbele rijen.
+export const vanSite = id => String(id)[14] === '8';
+export async function beursId(b) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${b.datum}|${plat(b.plaats) || plat(b.naam)}`)));
+  h[6] = (h[6] & 15) | 128; h[8] = (h[8] & 63) | 128;
+  const x = [...h.slice(0, 16)].map(n => n.toString(16).padStart(2, '0')).join('');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+
+// Zelfde beurs = zelfde datum en dezelfde plaats of naam.
+// nieuw: staat nog niet in de app. verplaatst: zelfde naam en plaats, andere datum. weg: komende beurs die niet meer op de site staat.
+export function vergelijkAgenda(site, app, vandaag, verborgen = []) {
+  const vrij = new Set(app), over = [], terug = [];
+  for (const r of Array.isArray(site) ? site : []) {
+    const s = { naam: String(r?.naam ?? '').trim(), plaats: String(r?.plaats ?? '').trim(), datum: String(r?.datum ?? '').trim() };
+    if (s.plaats === 'Nog invullen') s.plaats = '';
+    if (!s.naam || !echteDatum(s.datum)) continue;
+    const m = [...vrij].find(b => b.datum === s.datum && ((plat(s.plaats) && plat(b.plaats) === plat(s.plaats)) || plat(b.naam) === plat(s.naam)));
+    if (!m) { over.push(s); continue; }
+    vrij.delete(m);
+    if (verborgen.includes(m.id)) terug.push(m.id);
+  }
+  const weg = new Set([...vrij].filter(b => vanSite(b.id) && b.datum >= vandaag && !verborgen.includes(b.id)));
+  const nieuw = [], verplaatst = [];
+  for (const s of over) {
+    const m = s.datum >= vandaag && [...weg].find(b => plat(b.naam) === plat(s.naam) && plat(b.plaats) === plat(s.plaats));
+    if (m) { weg.delete(m); verplaatst.push({ id: m.id, datum: s.datum }); } else nieuw.push(s);
+  }
+  return { nieuw, verplaatst, weg: [...weg].map(b => b.id), terug };
 }
